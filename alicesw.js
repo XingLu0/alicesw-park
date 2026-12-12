@@ -65,8 +65,8 @@
     const author = resolve(b.author_name) || resolve(b.original_author);
     const cover = resolve(b.cover_url);
     return { id: number(b.book_no), title: resolve(b.title), language: 'zh', mediaKind: 'novel',
-      authors: author ? [author] : [], subtitle: resolve(b.summary),
-      category: resolve(b.category_name), tags: Array.isArray(b.tags) ? b.tags.filter(t => typeof t === 'string') : [],
+      authors: author ? [author] : [], subtitle: resolve(b.summary) || resolve(b.synopsis),
+      category: resolve(b.category_name) || resolve(b.category?.name), tags: Array.isArray(b.tags) ? b.tags.map(t => typeof t === "string" ? t : t?.name).filter(t => typeof t === 'string') : [],
       uploaded: resolve(b.updated_at), cover: cover.startsWith('/api/v1/media/') ? home + cover : '' };
   }
   async function list(source, req, query) {
@@ -76,11 +76,81 @@
     if (Number(r.page) !== page || !Array.isArray(r.data)) fail('搜索分页异常');
     return { items: r.data.map(b => item(b, resolve)), page, hasNext: page < r.total_pages };
   }
+  // 原站作品榜使用运营区块编号，书籍详情仍使用公开书号。
+  const periods = { day: '日榜', week: '周榜', month: '月榜', total: '总榜' };
+  const boards = [
+    ['rising', '飙升榜', 20], ['hot', '热度榜', 18], ['serial', '连载榜', 25],
+    ['newbooks', '新书榜', 19], ['favorites', '收藏榜', 21], ['words', '字数榜', 22]
+  ].map(([key, label, block]) => {
+    const values = Object.keys(periods).slice(0, block === 22 ? 0 : block === 21 ? 4 : 3)
+      .map(value => ({ value, label: periods[value] }));
+    return { key, label, block, options: values.length ? [{
+      key: 'period', type: 'select', label: '周期', default: block === 21 ? 'total' : 'week', values
+    }] : [] };
+  });
+
+  async function boardPage(source, key, req) {
+    const board = boards.find(b => b.key === key);
+    if (!board) throw Park.error('CONFIG', '未知榜单');
+    const page = Number(number(req.page || 1)), option = board.options[0];
+    const period = req.options?.period || option?.default || '';
+    if (period && !option?.values.some(v => v.value === period)) throw Park.error('CONFIG', '无效周期');
+    const path = '/api/v1/operations/blocks/' + board.block + '/books?page=' + page +
+      '&page_size=12' + (period ? '&period=' + period : '');
+    const data = JSON.parse(await get(source, path)).data;
+    if (!Array.isArray(data?.books) || data.page !== page || (data.period || '') !== period) fail('榜单数据异常');
+    const items = data.books.map((b, i) => ({
+      ...item(b, v => typeof v === 'string' ? v : ''), rank: (page - 1) * data.page_size + i + 1
+    }));
+    return { items, page, hasNext: page < data.total_pages };
+  }
+
+  function media(path) {
+    if (typeof path !== 'string') return '';
+    if (path.startsWith('/api/v1/media/')) return home + path;
+    return path.startsWith(home + '/') ? path : '';
+  }
+  function commentItem(c, parentId) {
+    const body = Park.comments.text(String(c.content || '').trim());
+    for (const image of c.images || []) {
+      const url = media(typeof image === 'string' ? image : image.url || image.image_url);
+      if (url) body.push({ type: 'image', url });
+    }
+    if (!body.length) return null;
+    const author = { name: c.user?.nickname || '' };
+    const avatar = !c.is_anonymous && media(c.user?.avatar_url);
+    if (avatar) author.avatar = avatar;
+    return { id: number(c.comment_no), author, body, date: c.created_at,
+      likes: c.like_count, ...(parentId ? { parentId } :
+        { replyCount: c.reply_count, repliesAvailable: c.reply_count > 0 }) };
+  }
+  async function comments(value, req = {}) {
+    const id = number(value), page = Number(number(req.page || 1));
+    const parent = req.parentId ? number(req.parentId) : '';
+    // 公开书号与评论接口的内部 ID 不同。独立运行时也能从详情恢复映射。
+    const { result } = payload(await get(this, '/books/' + id), 'initialBook');
+    if (number(result.initialBook.book_no) !== id) fail('作品编号不匹配');
+    const target = number(result.initialBook.id);
+    const path = parent ? '/' + parent + '/replies?' : '?target_type=book&target_id=' + target + '&';
+    const data = JSON.parse(await get(this, '/api/v1/comments' + path + 'page=' + page + '&page_size=20')).data;
+    if (data?.comments_closed) throw Park.error('UNSUPPORTED', '原站已关闭评论');
+    if (data?.page !== page || !Array.isArray(data.comments)) fail('评论数据异常');
+    const items = [], seen = new Set();
+    for (const c of data.comments) {
+      if (c.target_type !== 'book' || String(c.target_id) !== target ||
+          (parent && String(c.root_no) !== parent)) fail('评论与作品或楼层不匹配');
+      const entry = commentItem(c, parent);
+      if (entry && !seen.has(entry.id)) { seen.add(entry.id); items.push(entry); }
+    }
+    return { items, page, total: data.total, hasNext: items.length > 0 &&
+      page < data.total_pages && data.has_more !== false };
+  }
+
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.1.0', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.2.0', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
-    description: '最新小说、关键词搜索、章节目录与公开正文阅读',
+    description: '作品排行、标签搜索、小说阅读与只读评论',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
     account: {
       type: 'cookies', title: '爱丽丝书屋网页登录', required: false,
@@ -109,9 +179,15 @@
         await this.store.flush();
       }
     },
-    defaultFeed: 'latest', feeds: [{ key: 'latest', label: '最新' }],
-    feed(key, req) { return list(this, req, 'sort=latest'); },
-    search(req) { return list(this, req, 'q=' + encodeURIComponent(String(req.keyword || '').trim())); },
+    defaultFeed: 'rising',
+    feeds: [...boards.map(({ key, label, options }) => ({ key, label, options })), { key: 'latest', label: '最新' }],
+    rankings: boards.map(({ key, label }) => ({ key, label, feed: key, category: 'novel', section: 'site', metric: label })),
+    feed(key, req) { return key === 'latest' ? list(this, req, 'sort=latest') : boardPage(this, key, req); },
+    search(req) {
+      const word = String(req.keyword || '').trim();
+      return list(this, req, word.startsWith('tag:') ? 'tag=' + encodeURIComponent(word.slice(4)) : 'q=' + encodeURIComponent(word));
+    },
+    comments,
     async detail(value) {
       const id = number(value), path = '/books/' + id;
       const { result, resolve } = payload(await get(this, path), 'initialBook');
@@ -123,7 +199,10 @@
       if (!Array.isArray(data) || !data.length || data.length < result.initialChapterTotal) fail('目录为空或不完整');
       const chapters = data.map(c => ({ id: number(c.chapter_no),
         title: (c.is_free === false && !c.is_unlocked ? '🔒 ' : '') + (c.display_title || c.title) }));
-      return { ...info, url: home + path, description: info.subtitle, chapters };
+      const tags = info.tags.length ? [{ namespace: 'tag', label: '标签',
+        tags: info.tags.map(name => ({ name, keyword: 'tag:' + name })) }] : [];
+      return { ...info, tags, url: home + path, description: info.subtitle, chapters,
+        comments: result.initialBook.comments_count, commentsAvailable: result.initialBook.comments_closed !== true };
     },
     async textChapter(value, chapterId) {
       const id = number(value), cid = number(chapterId);
