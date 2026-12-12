@@ -20,7 +20,7 @@
     if (r.status === 403) throw Park.error('BLOCKED', '原站拒绝访问');
     return JSON.parse(source.http.ensureOk(r).body).data;
   }
-  // 仅用于存在公开版本的目录和章节。账号列表仍要求有效会话。
+  // 仅用于存在公开版本的目录和章节。
   async function optionalAccountData(source, path, token) {
     try { return await authorized(source, path, token); }
     catch (e) {
@@ -91,31 +91,6 @@
       authors: author ? [author] : [], subtitle: readingText(resolve(b.summary) || resolve(b.synopsis) || ''),
       category: resolve(b.category_name) || resolve(b.category?.name), tags: Array.isArray(b.tags) ? b.tags.map(t => typeof t === "string" ? t : t?.name).filter(t => typeof t === 'string') : [],
       uploaded: resolve(b.updated_at), cover: cover.startsWith('/api/v1/media/') ? home + cover : '' };
-  }
-  async function accountPage(source, key, req) {
-    const page = Number(number(req.page || 1));
-    const path = key === 'bookshelf' ? '/api/v1/bookshelf' : '/api/v1/reading-history';
-    const token = source.store.get('session', '');
-    const data = await authorized(source, path + '?page=' + page + '&page_size=20', token);
-    const pagination = data?.pagination;
-    if (Number(pagination?.current_page) !== page || !(Number(pagination.total_pages) >= 0))
-      fail('账号列表分页异常');
-    const rows = data.items ?? (Number(pagination.total_count) === 0 ? [] : null);
-    if (!Array.isArray(rows)) fail('账号列表格式异常');
-    const items = [];
-    for (const row of rows) {
-      if (row.book_state === 'deleted') continue;
-      if (!row.book_no || !row.book_title) fail('账号列表缺少作品信息');
-      const progress = row.reading_progress;
-      const chapter = progress?.chapter_display_title || progress?.chapter_title;
-      items.push({
-        id: number(row.book_no), title: row.book_title, language: 'zh', mediaKind: 'novel',
-        authors: row.book_author ? [row.book_author] : [], cover: media(row.book_cover_url),
-        subtitle: chapter ? '上次读到：' + chapter : '', category: '', tags: [],
-        uploaded: row.last_read_at || progress?.updated_at || row.added_at || ''
-      });
-    }
-    return { items, page, hasNext: page < pagination.total_pages };
   }
   async function list(source, req, query) {
     const page = Number(number(req.page || 1));
@@ -195,10 +170,10 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.3.2', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.3.3', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
-    description: '账号书架、阅读历史、作品排行、标签搜索、小说阅读与只读评论',
+    description: '作品排行、标签搜索、小说阅读与只读评论',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
     account: {
       type: 'cookies', title: '爱丽丝书屋网页登录', required: false,
@@ -230,13 +205,10 @@
     defaultFeed: 'latest',
     feeds: [
       { key: 'latest', label: '最新' },
-      { key: 'bookshelf', label: '我的书架' },
-      { key: 'history', label: '阅读历史' },
       ...boards.map(({ key, label, options }) => ({ key, label, options }))
     ],
     rankings: boards.map(({ key, label }) => ({ key, label, feed: key, category: 'novel', section: 'site', metric: label })),
     feed(key, req = {}) {
-      if (key === 'bookshelf' || key === 'history') return accountPage(this, key, req);
       return key === 'latest' ? list(this, req, 'sort=latest') : boardPage(this, key, req);
     },
     search(req) {
