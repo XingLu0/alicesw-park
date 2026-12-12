@@ -1,6 +1,7 @@
 (function () {
   'use strict';
   const home = 'https://www.alicesw.com';
+  const bookIds = new Map();
   function fail(message) { throw Park.error('PARSE', message); }
   function number(value) {
     if (!/^[1-9]\d{0,14}$/.test(String(value))) throw Park.error('NOT_FOUND', '编号无效');
@@ -194,7 +195,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.3.1', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.3.2', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '账号书架、阅读历史、作品排行、标签搜索、小说阅读与只读评论',
@@ -248,6 +249,8 @@
       const { result, resolve } = payload(await get(this, path), 'initialBook');
       const info = item(result.initialBook, resolve);
       if (info.id !== id) fail('作品编号不匹配');
+      if (bookIds.size >= 64) bookIds.delete(bookIds.keys().next().value);
+      bookIds.set(id, number(result.initialBook.id));
       const pathList = '/api/v1/books/' + number(result.initialBook.id) + '/chapters?page=1&page_size=100';
       const token = this.store.get('session', '');
       const complete = rows => Array.isArray(rows) && rows.length > 0 &&
@@ -268,25 +271,48 @@
     },
     async textChapter(value, chapterId) {
       const id = number(value), cid = number(chapterId);
-      const { result, resolve } = payload(await get(this, '/read/' + cid), 'chapter');
-      const c = result.chapter;
-      if (number(result.book.book_no) !== id || number(c.chapter_no) !== cid) fail('章节与作品不匹配');
       const token = this.store.get('session', '');
-      let content = resolve(c.content);
-      if (token) {
-        const request = c.can_read === true && content.trim() ? optionalAccountData : authorized;
-        const data = await request(this, '/api/v1/chapters/' + cid, token);
-        if (data) {
-          if (number(data.chapter?.chapter_no) !== cid || number(data.chapter.book_id) !== number(result.book.id)) fail('章节与作品不匹配');
-          if (data.can_read !== true) throw Park.error('BLOCKED', '当前账号无权阅读本章');
+      const path = '/api/v1/chapters/' + cid;
+      let data, content, title;
+      try {
+        data = token ? await authorized(this, path, token) : JSON.parse(await get(this, path)).data;
+      } catch (e) {
+        if (!['LOGIN_REQUIRED', 'BLOCKED', 'NETWORK', 'HTTP', 'NOT_FOUND', 'PARSE'].includes(e.code) && !(e instanceof SyntaxError)) throw e;
+      }
+      if (data?.chapter) {
+        if (number(data.chapter.chapter_no) !== cid) fail('章节编号不匹配');
+        if (data.can_read === false) throw Park.error(token ? 'BLOCKED' : 'LOGIN_REQUIRED', '原站未开放本章阅读');
+      }
+      if (data?.chapter && data.can_read === true && typeof data.content === 'string' && data.content.trim()) {
+        let internal = bookIds.get(id);
+        if (!internal) {
+          // 从历史直接进入章节时，运行时可能还没有加载过目录。
+          try {
+            const book = payload(await get(this, '/books/' + id), 'initialBook').result.initialBook;
+            if (String(book.book_no) === id) internal = number(book.id);
+          } catch (e) {
+            if (!['NETWORK', 'HTTP', 'PARSE', 'NOT_FOUND', 'BLOCKED'].includes(e.code) && !(e instanceof SyntaxError)) throw e;
+          }
+        }
+        if (internal) {
+          if (number(data.chapter.book_id) !== internal) fail('章节与作品不匹配');
+          title = data.chapter.display_title || data.chapter.title;
           content = data.content;
-        } else if (c.can_read !== true) throw Park.error('LOGIN_REQUIRED', '请登录后检查阅读权限');
-      } else if (c.can_read !== true) throw Park.error('LOGIN_REQUIRED', '请登录后检查阅读权限');
+        }
+      }
+      if (!content) {
+        const { result, resolve } = payload(await get(this, '/read/' + cid), 'chapter');
+        const c = result.chapter;
+        if (number(result.book.book_no) !== id || number(c.chapter_no) !== cid) fail('章节与作品不匹配');
+        if (c.can_read !== true) throw Park.error('LOGIN_REQUIRED', '请登录后检查阅读权限');
+        title = resolve(c.title);
+        content = resolve(c.content);
+      }
       if (typeof content !== 'string') fail('正文格式异常');
       const paragraphs = readingText(content).split('\n').map(p => p.trim()).filter(Boolean);
       if (/^打赏\s+评论$/.test(paragraphs[paragraphs.length - 1])) paragraphs.pop();
       if (!paragraphs.length) fail('正文为空或受限');
-      return { title: resolve(c.title), paragraphs };
+      return { title, paragraphs };
     }
   });
 })();
