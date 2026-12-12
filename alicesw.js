@@ -147,7 +147,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.2.0', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.2.1', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '作品排行、标签搜索、小说阅读与只读评论',
@@ -179,8 +179,8 @@
         await this.store.flush();
       }
     },
-    defaultFeed: 'rising',
-    feeds: [...boards.map(({ key, label, options }) => ({ key, label, options })), { key: 'latest', label: '最新' }],
+    defaultFeed: 'latest',
+    feeds: [{ key: 'latest', label: '最新' }, ...boards.map(({ key, label, options }) => ({ key, label, options }))],
     rankings: boards.map(({ key, label }) => ({ key, label, feed: key, category: 'novel', section: 'site', metric: label })),
     feed(key, req) { return key === 'latest' ? list(this, req, 'sort=latest') : boardPage(this, key, req); },
     search(req) {
