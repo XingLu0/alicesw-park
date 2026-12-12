@@ -1,0 +1,16 @@
+{
+  "name": "爱丽丝书屋书源",
+  "apiVersion": 2,
+  "sources": [
+    {
+      "key": "alicesw",
+      "name": "爱丽丝书屋",
+      "version": "1.1.0",
+      "minAppVersion": "0.9.2",
+      "description": "最新小说、关键词搜索、章节目录与公开正文阅读",
+      "file": "alicesw.js",
+      "sha256": "9a69debedde08816d552f3fc578f89b5743ede6aa6df70fd685650ee8b7489ae",
+      "apiVersion": 2
+    }
+  ]
+}
