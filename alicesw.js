@@ -61,11 +61,25 @@
     return { result, resolve: v => typeof v !== 'string' || v === '$undefined' ? '' :
       /^\$[a-f0-9]+$/i.test(v) ? texts[v.slice(1)] || '' : v.replace(/^\$\$/, '$') };
   }
+  // 正文与简介可能混用纯文本、HTML 和转义后的换行标签。
+  function readingText(text) {
+    let value = text;
+    for (let i = 0; i < 2 && value.includes('&'); i++) {
+      value = Park.html.unescape(value);
+    }
+    return value
+      .replace(/\r\n?/g, '\n')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+      .replace(/\\?<\/?(?:br|p|div|hr|li|h[1-6]|blockquote|section|article)(?:\s[^<>]*?)?\/?>/gi, '\n')
+      .replace(/\\?<\/?(?:span|a|strong|em|b|i|u|font|small|img|sup|sub)(?:\s[^<>]*?)?\/?>/gi, '')
+      .trim();
+  }
   function item(b, resolve) {
     const author = resolve(b.author_name) || resolve(b.original_author);
     const cover = resolve(b.cover_url);
     return { id: number(b.book_no), title: resolve(b.title), language: 'zh', mediaKind: 'novel',
-      authors: author ? [author] : [], subtitle: resolve(b.summary) || resolve(b.synopsis),
+      authors: author ? [author] : [], subtitle: readingText(resolve(b.summary) || resolve(b.synopsis) || ''),
       category: resolve(b.category_name) || resolve(b.category?.name), tags: Array.isArray(b.tags) ? b.tags.map(t => typeof t === "string" ? t : t?.name).filter(t => typeof t === 'string') : [],
       uploaded: resolve(b.updated_at), cover: cover.startsWith('/api/v1/media/') ? home + cover : '' };
   }
@@ -147,7 +161,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.2.1', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.2.2', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '作品排行、标签搜索、小说阅读与只读评论',
@@ -218,7 +232,7 @@
         content = data.content;
       } else if (c.can_read !== true) throw Park.error('LOGIN_REQUIRED', '请登录后检查阅读权限');
       if (typeof content !== 'string') fail('正文格式异常');
-      const paragraphs = content.split(/\r?\n/).map(p => p.trim()).filter(Boolean);
+      const paragraphs = readingText(content).split('\n').map(p => p.trim()).filter(Boolean);
       if (/^打赏\s+评论$/.test(paragraphs[paragraphs.length - 1])) paragraphs.pop();
       if (!paragraphs.length) fail('正文为空或受限');
       return { title: resolve(c.title), paragraphs };
