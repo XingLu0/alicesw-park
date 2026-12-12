@@ -19,6 +19,14 @@
     if (r.status === 403) throw Park.error('BLOCKED', '原站拒绝访问');
     return JSON.parse(source.http.ensureOk(r).body).data;
   }
+  // 仅用于存在公开版本的目录和章节。账号列表仍要求有效会话。
+  async function optionalAccountData(source, path, token) {
+    try { return await authorized(source, path, token); }
+    catch (e) {
+      if (['LOGIN_REQUIRED', 'BLOCKED', 'NETWORK', 'HTTP'].includes(e.code) || e instanceof SyntaxError) return null;
+      throw e;
+    }
+  }
   async function profile(source, token) {
     const user = await authorized(source, '/api/v1/users/me', token);
     if (!user || !(user.id || user.user_no || user.username)) throw Park.error('LOGIN_REQUIRED', '无法确认账号');
@@ -186,7 +194,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.3.0', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.3.1', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '账号书架、阅读历史、作品排行、标签搜索、小说阅读与只读评论',
@@ -242,8 +250,15 @@
       if (info.id !== id) fail('作品编号不匹配');
       const pathList = '/api/v1/books/' + number(result.initialBook.id) + '/chapters?page=1&page_size=100';
       const token = this.store.get('session', '');
-      const data = token ? await authorized(this, pathList, token) : JSON.parse(await get(this, pathList)).data;
-      if (!Array.isArray(data) || !data.length || data.length < result.initialChapterTotal) fail('目录为空或不完整');
+      const complete = rows => Array.isArray(rows) && rows.length > 0 &&
+        rows.length >= Number(result.initialChapterTotal || 0);
+      let data = token ? await optionalAccountData(this, pathList, token) : null;
+      // 详情页有时只预载最后 20 章，只有完整目录才可用于回退。
+      if (!complete(data) && result.initialChapterTotal && complete(result.initialChapters)) {
+        data = result.initialChapters.slice().sort((a, b) => a.chapter_index - b.chapter_index);
+      }
+      if (!complete(data)) data = JSON.parse(await get(this, pathList)).data;
+      if (!complete(data)) fail('目录为空或不完整');
       const chapters = data.map(c => ({ id: number(c.chapter_no),
         title: (c.is_free === false && !c.is_unlocked ? '🔒 ' : '') + (c.display_title || c.title) }));
       const tags = info.tags.length ? [{ namespace: 'tag', label: '标签',
@@ -259,10 +274,13 @@
       const token = this.store.get('session', '');
       let content = resolve(c.content);
       if (token) {
-        const data = await authorized(this, '/api/v1/chapters/' + cid, token);
-        if (number(data?.chapter?.chapter_no) !== cid || number(data.chapter.book_id) !== number(result.book.id)) fail('章节与作品不匹配');
-        if (data.can_read !== true) throw Park.error('BLOCKED', '当前账号无权阅读本章');
-        content = data.content;
+        const request = c.can_read === true && content.trim() ? optionalAccountData : authorized;
+        const data = await request(this, '/api/v1/chapters/' + cid, token);
+        if (data) {
+          if (number(data.chapter?.chapter_no) !== cid || number(data.chapter.book_id) !== number(result.book.id)) fail('章节与作品不匹配');
+          if (data.can_read !== true) throw Park.error('BLOCKED', '当前账号无权阅读本章');
+          content = data.content;
+        } else if (c.can_read !== true) throw Park.error('LOGIN_REQUIRED', '请登录后检查阅读权限');
       } else if (c.can_read !== true) throw Park.error('LOGIN_REQUIRED', '请登录后检查阅读权限');
       if (typeof content !== 'string') fail('正文格式异常');
       const paragraphs = readingText(content).split('\n').map(p => p.trim()).filter(Boolean);
