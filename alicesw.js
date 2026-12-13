@@ -11,14 +11,18 @@
     return source.http.ensureOk(await source.http.get(home + path)).body;
   }
 
-  async function authorized(source, path, token) {
+  async function authorized(source, path, token, method = 'GET') {
     if (!token || /[\s\x00-\x1f]/.test(token)) throw Park.error('LOGIN_REQUIRED', '请在原站登录');
-    const r = await source.http.get(home + path, {
+    const r = await source.http.request({
+      url: home + path, method,
+      ...(method === 'POST' ? { json: {} } : {}),
       headers: { Authorization: 'Bearer ' + token }, followRedirects: false
     });
     if (r.status === 401) throw Park.error('LOGIN_REQUIRED', '登录已失效，请重新登录');
     if (r.status === 403) throw Park.error('BLOCKED', '原站拒绝访问');
-    return JSON.parse(source.http.ensureOk(r).body).data;
+    source.http.ensureOk(r);
+    // 写入结果由后续状态查询确认，移出书架时可能没有响应正文。
+    if (method === 'GET') return JSON.parse(r.body).data;
   }
   // 仅用于存在公开版本的目录和章节。
   async function optionalAccountData(source, path, token) {
@@ -92,6 +96,62 @@
       category: resolve(b.category_name) || resolve(b.category?.name), tags: Array.isArray(b.tags) ? b.tags.map(t => typeof t === "string" ? t : t?.name).filter(t => typeof t === 'string') : [],
       uploaded: resolve(b.updated_at), cover: cover.startsWith('/api/v1/media/') ? home + cover : '' };
   }
+  async function bookshelf(source, req) {
+    const page = Number(number(req.page || 1));
+    const path = '/api/v1/bookshelf';
+    const token = source.store.get('session', '');
+    const data = await authorized(source, path + '?page=' + page + '&page_size=20', token);
+    const pagination = data?.pagination;
+    if (Number(pagination?.current_page) !== page || !(Number(pagination.total_pages) >= 0))
+      fail('书架分页异常');
+    const rows = data.items ?? (Number(pagination.total_count) === 0 ? [] : null);
+    if (!Array.isArray(rows)) fail('书架格式异常');
+    const items = [];
+    for (const row of rows) {
+      if (row.book_state === 'deleted') continue;
+      if (!row.book_no || !row.book_title) fail('书架缺少作品信息');
+      const progress = row.reading_progress;
+      const chapter = progress?.chapter_display_title || progress?.chapter_title;
+      items.push({
+        id: number(row.book_no), title: row.book_title, language: 'zh', mediaKind: 'novel',
+        authors: row.book_author ? [row.book_author] : [], cover: media(row.book_cover_url),
+        subtitle: chapter ? '上次读到：' + chapter : '', category: '', tags: [],
+        uploaded: row.last_read_at || progress?.updated_at || row.added_at || ''
+      });
+    }
+    return { items, page, hasNext: page < pagination.total_pages };
+  }
+  async function interaction(value, action = {}) {
+    const id = number(value);
+    const token = this.store.get('session', '');
+    if (!token) throw Park.error('LOGIN_REQUIRED', '请登录后使用原站书架');
+    const write = action.type !== undefined || action.value !== undefined;
+    if (write && (action.type !== 'favorite' || typeof action.value !== 'boolean'))
+      throw Park.error('CONFIG', '仅支持加入或移出原站书架');
+
+    // 网站书架使用内部书籍 ID，不能把公开书号直接用于写入。
+    let internal = bookIds.get(id);
+    if (!internal) {
+      const book = payload(await get(this, '/books/' + id), 'initialBook').result.initialBook;
+      if (number(book.book_no) !== id) fail('作品编号不匹配');
+      internal = number(book.id);
+    }
+    const path = '/api/v1/bookshelf/books/' + internal;
+    const read = async () => {
+      const data = await authorized(this, path + '/state', token);
+      if (typeof data?.in_bookshelf !== 'boolean') fail('无法确认原站书架状态');
+      return data.in_bookshelf;
+    };
+    let current = await read();
+    if (write && current !== action.value) {
+      if (this.store.get('session', '') !== token) throw Park.error('LOGIN_REQUIRED', '登录状态已变化，请重试');
+      await authorized(this, path, token, action.value ? 'POST' : 'DELETE');
+      current = await read();
+      if (current !== action.value) fail('原站未确认书架变更，请刷新后重试');
+    }
+    return [{ type: 'favorite', value: current, canUnset: true }];
+  }
+
   async function list(source, req, query) {
     const page = Number(number(req.page || 1));
     const { result, resolve } = payload(await get(source, '/search?' + query + '&page=' + page), 'results');
@@ -170,10 +230,10 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.3.3', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.4.0', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
-    description: '作品排行、标签搜索、小说阅读与只读评论',
+    description: '原站书架与收藏、作品排行、标签搜索、小说阅读与只读评论',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
     account: {
       type: 'cookies', title: '爱丽丝书屋网页登录', required: false,
@@ -205,10 +265,13 @@
     defaultFeed: 'latest',
     feeds: [
       { key: 'latest', label: '最新' },
-      ...boards.map(({ key, label, options }) => ({ key, label, options }))
+      ...boards.map(({ key, label, options }) => ({ key, label, options })),
+      { key: 'bookshelf', label: '我的书架' }
     ],
     rankings: boards.map(({ key, label }) => ({ key, label, feed: key, category: 'novel', section: 'site', metric: label })),
+    interaction,
     feed(key, req = {}) {
+      if (key === 'bookshelf') return bookshelf(this, req);
       return key === 'latest' ? list(this, req, 'sort=latest') : boardPage(this, key, req);
     },
     search(req) {
