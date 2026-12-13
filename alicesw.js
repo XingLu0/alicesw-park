@@ -106,6 +106,12 @@
     { value: 'added', label: '最近收藏' }, { value: 'read', label: '最近阅读' },
     { value: 'latest', label: '最近更新' }, { value: 'words', label: '字数最多' }
   ];
+  async function shelfGroups(source, token) {
+    const groups = await authorized(source, '/api/v1/bookshelf/groups', token);
+    if (!Array.isArray(groups) || groups.some(g => !Number.isSafeInteger(g?.id) ||
+        g.id < 1 || typeof g.name !== 'string' || !g.name.trim())) fail('书架分组数据异常');
+    return groups;
+  }
   async function bookshelf(source, req) {
     const page = Number(number(req.page || 1));
     const path = '/api/v1/bookshelf';
@@ -113,7 +119,10 @@
     const sort = req.options?.sort || 'added';
     if (!shelfSorts.some(v => v.value === sort)) throw Park.error('CONFIG', '无效的书架排序');
     // 原站省略 sort 时按最近阅读排序，必须在分页前指定收藏顺序。
-    const query = '?page=' + page + '&page_size=20' + (sort === 'read' ? '' : '&sort=' + sort);
+    const group = req.options?.group;
+    const keyword = String(req.options?.keyword || '').trim();
+    const query = '?page=' + page + '&page_size=20' + (sort === 'read' ? '' : '&sort=' + sort) +
+      (group ? '&group_id=' + number(group) : '') + (keyword ? '&q=' + encodeURIComponent(keyword) : '');
     const data = await authorized(source, path + query, token);
     const pagination = data?.pagination;
     if (Number(pagination?.current_page) !== page || !(Number(pagination.total_pages) >= 0))
@@ -158,23 +167,38 @@
       if (entries === null) return null;
       if (!Array.isArray(entries) || entries.some(e => String(e?.book_id) !== internal))
         fail('无法确认原站书架中的作品编号');
+      if (entries.length > 1) fail('原站返回重复书架记录，请刷新');
       return entries[0] || null;
     };
     let current = await read();
     if (write && Boolean(current) !== action.value) {
       let body;
       if (action.value) {
-        const groups = await authorized(this, '/api/v1/bookshelf/groups', token);
-        const group = Array.isArray(groups) && groups.find(g => g.is_default === true);
-        if (!group || !Number.isSafeInteger(group.id) || group.id < 1)
-          fail('未找到默认分组，请先在原站书架检查分组');
+        const groups = await shelfGroups(this, token);
+        const name = String(this.config?.shelfGroup || '').trim();
+        const matches = groups.filter(g => name ? g.name.trim() === name : g.is_default === true);
+        if (matches.length !== 1) fail('无法确定收藏分组，请检查站点设置中的分组名称');
+        const group = matches[0];
         body = { group_id: group.id, notify: false };
       }
       if (this.store.get('session', '') !== token) throw Park.error('LOGIN_REQUIRED', '登录状态已变化，请重试');
-      await authorized(this, path, token, action.value ? 'POST' : 'DELETE', body);
-      current = await read();
-      if (Boolean(current) !== action.value || (body && current.group_id !== body.group_id))
-        fail('书架未确认变更，请在原站核对账号和分组');
+      // 网络中断时写入可能已生效。只重查状态，不重复提交写操作。
+      let writeError;
+      try {
+        await authorized(this, path, token, action.value ? 'POST' : 'DELETE', body);
+      } catch (error) {
+        if (error.code !== 'NETWORK' && error.status !== (action.value ? 409 : 404)) throw error;
+        writeError = error;
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (this.store.get('session', '') !== token) throw Park.error('LOGIN_REQUIRED', '登录状态已变化，请重试');
+        current = await read();
+        if (Boolean(current) === action.value && (!body || Number(current.group_id) === body.group_id)) break;
+        if (attempt === 1) {
+          if (writeError) throw writeError;
+          fail('书架未确认变更，请在原站核对账号和分组');
+        }
+      }
     }
     return [{ type: 'favorite', value: Boolean(current), canUnset: true }];
   }
@@ -194,7 +218,12 @@
     select('scope', '搜索范围', { '': '全部', title: '书名', author: '作者',
       tag: '标签 · 全部匹配', tag_any: '标签 · 任意匹配' }), ...browseFilters
   ];
-  async function filterOptions({ filter }) {
+  async function filterOptions({ filter, feed }) {
+    if (feed === 'bookshelf' && filter === 'group') {
+      const groups = await shelfGroups(this, this.store.get('session', ''));
+      return [{ value: '', label: '全部分组' },
+        ...groups.map(g => ({ value: String(g.id), label: g.name }))];
+    }
     if (filter !== 'category') return [];
     const { result } = payload(await get(this, '/search'), 'results');
     const categories = result.categories?.filter(c => c.is_active !== false && c.name);
@@ -361,11 +390,12 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.6.0', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.7.0', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
-    description: '分类筛选、多标签搜索、作者作品、相关推荐、原站书架与小说阅读',
+    description: '书架分组与搜索、连载追更、作者与标签订阅、分类推荐和小说阅读',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
+    settings: [{ key: 'shelfGroup', type: 'text', label: '新收藏分组名称（留空使用原站默认分组）', default: '' }],
     account: {
       type: 'cookies', title: '爱丽丝书屋网页登录', required: false,
       hint: '打开原站，点击登录。成功后返回应用，令牌过期时请重新登录。',
@@ -399,6 +429,8 @@
       { key: 'categories', label: '分类', options: browseFilters },
       ...boards.map(({ key, label, options }) => ({ key, label, options })),
       { key: 'bookshelf', label: '我的书架', options: [
+        { key: 'group', type: 'select', label: '书架分组', default: '', dynamic: true, values: [] },
+        { key: 'keyword', type: 'text', label: '书架内搜索', default: '' },
         { key: 'sort', type: 'select', label: '排序', default: 'added', values: shelfSorts }
       ] }
     ],
@@ -411,6 +443,8 @@
     },
     search(req) {
       const word = String(req.keyword || '').trim();
+      const shelf = /^(?:书架|shelf)[:：](.*)$/i.exec(word);
+      if (shelf) return bookshelf(this, { page: req.page, options: { keyword: shelf[1] } });
       return list(this, req, searchQuery(word, req.filters));
     },
     comments,
@@ -487,4 +521,11 @@
       return { title, paragraphs };
     }
   });
+  if (typeof Park.enableUpdateSubscriptions === 'function') {
+    Park.enableUpdateSubscriptions(Park.__pending, { dimensions: [
+      { key: 'work', label: '作品连载', hint: '输入作品编号或详情链接' },
+      { key: 'filter', label: '作者或标签', hint: '从详情页标签菜单添加' },
+      { key: 'search', label: '搜索关键词', hint: '输入要关注的关键词' }
+    ], searchFilters: { sort: 'newest' } });
+  }
 })();
