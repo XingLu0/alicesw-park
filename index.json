@@ -5,11 +5,11 @@
     {
       "key": "alicesw",
       "name": "爱丽丝书屋",
-      "version": "1.4.1",
+      "version": "1.4.2",
       "minAppVersion": "0.9.2",
       "description": "原站书架与收藏、作品排行、标签搜索、小说阅读与只读评论",
       "file": "alicesw.js",
-      "sha256": "c757751b338d848006673c67b7216ab7cc949b862d4aff5fb03acb26de93c5ec",
+      "sha256": "6b47dc183a3b495e07bd0819464d7b419940aa456d868453ff6857de89a9e4f1",
       "apiVersion": 2
     }
   ]

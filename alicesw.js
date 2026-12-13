@@ -11,11 +11,11 @@
     return source.http.ensureOk(await source.http.get(home + path)).body;
   }
 
-  async function authorized(source, path, token, method = 'GET') {
+  async function authorized(source, path, token, method = 'GET', body) {
     if (!token || /[\s\x00-\x1f]/.test(token)) throw Park.error('LOGIN_REQUIRED', '请在原站登录');
     const r = await source.http.request({
       url: home + path, method,
-      ...(method === 'POST' ? { json: {} } : {}),
+      ...(method === 'POST' ? { json: body } : {}),
       headers: { Authorization: 'Bearer ' + token,
         ...(method === 'GET' && path.startsWith('/api/v1/bookshelf') ? { 'Cache-Control': 'no-cache' } : {})
       }, followRedirects: false
@@ -23,8 +23,12 @@
     if (r.status === 401) throw Park.error('LOGIN_REQUIRED', '登录已失效，请重新登录');
     if (r.status === 403) throw Park.error('BLOCKED', '原站拒绝访问');
     source.http.ensureOk(r);
-    // 写入结果由后续状态查询确认，移出书架时可能没有响应正文。
-    if (method === 'GET') return JSON.parse(r.body).data;
+    if (method !== 'GET' && !r.body?.trim()) return;
+    const response = JSON.parse(r.body);
+    if (path.startsWith('/api/v1/bookshelf') &&
+        (response.error || (response.code != null && ![0, 200, 201, 204].includes(Number(response.code)))))
+      fail('原站未接受请求，请检查账号状态');
+    return response.data;
   }
   // 仅用于存在公开版本的目录和章节。
   async function optionalAccountData(source, path, token) {
@@ -148,19 +152,31 @@
       internal = number(book.id);
     }
     const path = '/api/v1/bookshelf/books/' + internal;
+    // 用书架成员查询确认实际归属，不能只看详情页的 in_bookshelf 标记。
     const read = async () => {
-      const data = await authorized(this, path + '/state', token);
-      if (typeof data?.in_bookshelf !== 'boolean') fail('无法确认原站书架状态');
-      return data.in_bookshelf;
+      const entries = await authorized(this, '/api/v1/bookshelf/contains?book_ids=' + internal, token);
+      if (entries === null) return null;
+      if (!Array.isArray(entries) || entries.some(e => String(e?.book_id) !== internal))
+        fail('无法确认原站书架中的作品编号');
+      return entries[0] || null;
     };
     let current = await read();
-    if (write && current !== action.value) {
+    if (write && Boolean(current) !== action.value) {
+      let body;
+      if (action.value) {
+        const groups = await authorized(this, '/api/v1/bookshelf/groups', token);
+        const group = Array.isArray(groups) && groups.find(g => g.is_default === true);
+        if (!group || !Number.isSafeInteger(group.id) || group.id < 1)
+          fail('未找到默认分组，请先在原站书架检查分组');
+        body = { group_id: group.id, notify: false };
+      }
       if (this.store.get('session', '') !== token) throw Park.error('LOGIN_REQUIRED', '登录状态已变化，请重试');
-      await authorized(this, path, token, action.value ? 'POST' : 'DELETE');
+      await authorized(this, path, token, action.value ? 'POST' : 'DELETE', body);
       current = await read();
-      if (current !== action.value) fail('原站未确认书架变更，请刷新后重试');
+      if (Boolean(current) !== action.value || (body && current.group_id !== body.group_id))
+        fail('书架未确认变更，请在原站核对账号和分组');
     }
-    return [{ type: 'favorite', value: current, canUnset: true }];
+    return [{ type: 'favorite', value: Boolean(current), canUnset: true }];
   }
 
   async function list(source, req, query) {
@@ -241,7 +257,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.4.1', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.4.2', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '原站书架与收藏、作品排行、标签搜索、小说阅读与只读评论',
