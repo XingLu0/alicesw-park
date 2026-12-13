@@ -16,7 +16,9 @@
     const r = await source.http.request({
       url: home + path, method,
       ...(method === 'POST' ? { json: {} } : {}),
-      headers: { Authorization: 'Bearer ' + token }, followRedirects: false
+      headers: { Authorization: 'Bearer ' + token,
+        ...(method === 'GET' && path.startsWith('/api/v1/bookshelf') ? { 'Cache-Control': 'no-cache' } : {})
+      }, followRedirects: false
     });
     if (r.status === 401) throw Park.error('LOGIN_REQUIRED', '登录已失效，请重新登录');
     if (r.status === 403) throw Park.error('BLOCKED', '原站拒绝访问');
@@ -96,11 +98,19 @@
       category: resolve(b.category_name) || resolve(b.category?.name), tags: Array.isArray(b.tags) ? b.tags.map(t => typeof t === "string" ? t : t?.name).filter(t => typeof t === 'string') : [],
       uploaded: resolve(b.updated_at), cover: cover.startsWith('/api/v1/media/') ? home + cover : '' };
   }
+  const shelfSorts = [
+    { value: 'added', label: '最近收藏' }, { value: 'read', label: '最近阅读' },
+    { value: 'latest', label: '最近更新' }, { value: 'words', label: '字数最多' }
+  ];
   async function bookshelf(source, req) {
     const page = Number(number(req.page || 1));
     const path = '/api/v1/bookshelf';
     const token = source.store.get('session', '');
-    const data = await authorized(source, path + '?page=' + page + '&page_size=20', token);
+    const sort = req.options?.sort || 'added';
+    if (!shelfSorts.some(v => v.value === sort)) throw Park.error('CONFIG', '无效的书架排序');
+    // 原站省略 sort 时按最近阅读排序，必须在分页前指定收藏顺序。
+    const query = '?page=' + page + '&page_size=20' + (sort === 'read' ? '' : '&sort=' + sort);
+    const data = await authorized(source, path + query, token);
     const pagination = data?.pagination;
     if (Number(pagination?.current_page) !== page || !(Number(pagination.total_pages) >= 0))
       fail('书架分页异常');
@@ -116,7 +126,8 @@
         id: number(row.book_no), title: row.book_title, language: 'zh', mediaKind: 'novel',
         authors: row.book_author ? [row.book_author] : [], cover: media(row.book_cover_url),
         subtitle: chapter ? '上次读到：' + chapter : '', category: '', tags: [],
-        uploaded: row.last_read_at || progress?.updated_at || row.added_at || ''
+        uploaded: (sort === 'added' ? row.added_at : sort === 'latest' ? row.last_chapter_at :
+          row.last_read_at || progress?.updated_at) || ''
       });
     }
     return { items, page, hasNext: page < pagination.total_pages };
@@ -230,7 +241,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.4.0', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.4.1', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '原站书架与收藏、作品排行、标签搜索、小说阅读与只读评论',
@@ -266,7 +277,9 @@
     feeds: [
       { key: 'latest', label: '最新' },
       ...boards.map(({ key, label, options }) => ({ key, label, options })),
-      { key: 'bookshelf', label: '我的书架' }
+      { key: 'bookshelf', label: '我的书架', options: [
+        { key: 'sort', type: 'select', label: '排序', default: 'added', values: shelfSorts }
+      ] }
     ],
     rankings: boards.map(({ key, label }) => ({ key, label, feed: key, category: 'novel', section: 'site', metric: label })),
     interaction,
