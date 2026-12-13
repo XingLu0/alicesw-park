@@ -179,9 +179,113 @@
     return [{ type: 'favorite', value: Boolean(current), canUnset: true }];
   }
 
-  async function list(source, req, query) {
+  function select(key, label, choices, initial = '') {
+    return { key, label, type: 'select', default: initial,
+      values: Object.entries(choices).map(([value, label]) => ({ value, label })) };
+  }
+  const browseFilters = [
+    { key: 'category', label: '分类', type: 'select', default: '', dynamic: true, values: [] },
+    select('status', '连载状态', { '': '全部', published: '连载中', completed: '已完结' }),
+    select('original', '来源', { '': '全部', '1': '仅原创' }),
+    select('sort', '排序', { relevance: '综合排序', popular: '最多阅读', favorites: '最多收藏',
+      words: '字数最多', latest: '最近更新', newest: '最新上架' }, 'relevance')
+  ];
+  const searchFilters = [
+    select('scope', '搜索范围', { '': '全部', title: '书名', author: '作者',
+      tag: '标签 · 全部匹配', tag_any: '标签 · 任意匹配' }), ...browseFilters
+  ];
+  async function filterOptions({ filter }) {
+    if (filter !== 'category') return [];
+    const { result } = payload(await get(this, '/search'), 'results');
+    const categories = result.categories?.filter(c => c.is_active !== false && c.name);
+    if (!categories?.length) fail('未找到原站分类');
+    return [{ value: '', label: '全部分类' },
+      ...categories.map(c => ({ value: number(c.id), label: c.name }))];
+  }
+  function searchQuery(word, filters = {}) {
+    const parts = [];
+    const add = (k, v) => parts.push(k + '=' + encodeURIComponent(v));
+    let scope = filters.scope || '';
+    const author = /^author-id:([1-9]\d*)$/.exec(word);
+    if (author) {
+      add('author', number(author[1]));
+      word = '';
+      scope = '';
+    } else if (word.startsWith('author:')) {
+      scope = 'author';
+      word = word.slice(7).trim();
+    } else if (word.startsWith('tag:')) {
+      const names = word.slice(4).split(/\s+tag:/);
+      if (names.length === 1 && !scope) {
+        add('tag', names[0]);
+        word = '';
+      } else {
+        word = names.join(' ');
+        scope = scope === 'tag_any' ? 'tag_any' : 'tag';
+      }
+    }
+    if (scope === 'tag' || scope === 'tag_any') {
+      const tags = [...new Set(word.split(/[\s,，、;；#＃]+/).filter(Boolean))];
+      if (!tags.length || tags.length > 8) throw Park.error('CONFIG', '请输入 1 至 8 个标签，用空格分隔');
+      word = tags.join(' ');
+    }
+    if (word) add('q', word);
+    for (const option of searchFilters) {
+      const v = option.key === 'scope' ? scope : filters[option.key];
+      if (!v || (option.key === 'sort' && v === 'relevance')) continue;
+      if (option.dynamic) number(v);
+      else if (!option.values.some(c => c.value === v)) throw Park.error('CONFIG', '无效搜索条件');
+      add(option.key, v);
+    }
+    return parts.join('&') || 'sort=relevance';
+  }
+
+  async function related(value, req = {}) {
+    const id = number(value), page = Number(number(req.page || 1));
+    let internal = bookIds.get(id);
+    if (!internal) {
+      const book = payload(await get(this, '/books/' + id), 'initialBook').result.initialBook;
+      if (number(book.book_no) !== id) fail('作品编号不匹配');
+      internal = number(book.id);
+    }
+    const cursor = req.cursor ? number(req.cursor) : '';
+    if (page > 1 && !cursor) return { items: [], page, hasNext: false };
+    const path = '/api/v1/books/' + internal + '/related' +
+      (cursor ? '?part=similar&cursor=' + cursor : '');
+    const data = JSON.parse(await get(this, path)).data;
+    if (!Array.isArray(data?.similar)) fail('相关推荐格式异常');
+    const seen = new Set([id]), items = [];
+    for (const b of data.similar) {
+      if (!b.book_no || !b.title || seen.has(String(b.book_no))) continue;
+      seen.add(String(b.book_no));
+      items.push(item(b, v => typeof v === 'string' ? v : ''));
+    }
+    const hasNext = items.length > 0 && data.similar_more === true && Number(data.similar_next) > Number(cursor);
+    return { items, page, hasNext, cursor: hasNext ? number(data.similar_next) : null };
+  }
+
+  async function authorSection(source, book, info, tags) {
+    const name = info.authors[0];
+    if (!name) return [];
+    const exact = /^[1-9]\d*$/.test(String(book.author_id));
+    const keyword = exact ? 'author-id:' + book.author_id : 'author:' + name;
+    tags.unshift({ namespace: 'artist', label: '作者作品', tags: [{ name, keyword }] });
+    try {
+      const result = await list(source, { page: 1 }, searchQuery(keyword), 4500);
+      const items = result.items.filter(b => b.id !== info.id && (exact || b.authors.includes(name))).slice(0, 6);
+      return items.length ? [{ title: exact ? '作者其他作品' : '同署名作品', items }] : [];
+    } catch (error) {
+      // 作者搜索不可用时仍可打开目录，通过作者标签重试。
+      if (error.code === 'CANCELLED') throw error;
+      return [];
+    }
+  }
+
+  async function list(source, req, query, timeout) {
     const page = Number(number(req.page || 1));
-    const { result, resolve } = payload(await get(source, '/search?' + query + '&page=' + page), 'results');
+    const path = '/search?' + query + '&page=' + page;
+    const html = timeout ? source.http.ensureOk(await source.http.get(home + path, { timeout })).body : await get(source, path);
+    const { result, resolve } = payload(html, 'results');
     const r = result.results;
     if (Number(r.page) !== page || !Array.isArray(r.data)) fail('搜索分页异常');
     return { items: r.data.map(b => item(b, resolve)), page, hasNext: page < r.total_pages };
@@ -257,10 +361,10 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.4.2', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '1.6.0', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
-    description: '原站书架与收藏、作品排行、标签搜索、小说阅读与只读评论',
+    description: '分类筛选、多标签搜索、作者作品、相关推荐、原站书架与小说阅读',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
     account: {
       type: 'cookies', title: '爱丽丝书屋网页登录', required: false,
@@ -292,20 +396,22 @@
     defaultFeed: 'latest',
     feeds: [
       { key: 'latest', label: '最新' },
+      { key: 'categories', label: '分类', options: browseFilters },
       ...boards.map(({ key, label, options }) => ({ key, label, options })),
       { key: 'bookshelf', label: '我的书架', options: [
         { key: 'sort', type: 'select', label: '排序', default: 'added', values: shelfSorts }
       ] }
     ],
     rankings: boards.map(({ key, label }) => ({ key, label, feed: key, category: 'novel', section: 'site', metric: label })),
-    interaction,
+    interaction, searchFilters, filterOptions, related,
     feed(key, req = {}) {
+      if (key === 'categories') return list(this, req, searchQuery('', req.options));
       if (key === 'bookshelf') return bookshelf(this, req);
       return key === 'latest' ? list(this, req, 'sort=latest') : boardPage(this, key, req);
     },
     search(req) {
       const word = String(req.keyword || '').trim();
-      return list(this, req, word.startsWith('tag:') ? 'tag=' + encodeURIComponent(word.slice(4)) : 'q=' + encodeURIComponent(word));
+      return list(this, req, searchQuery(word, req.filters));
     },
     comments,
     async detail(value) {
@@ -329,8 +435,10 @@
       const chapters = data.map(c => ({ id: number(c.chapter_no),
         title: (c.is_free === false && !c.is_unlocked ? '🔒 ' : '') + (c.display_title || c.title) }));
       const tags = info.tags.length ? [{ namespace: 'tag', label: '标签',
-        tags: info.tags.map(name => ({ name, keyword: 'tag:' + name })) }] : [];
-      return { ...info, tags, url: home + path, description: info.subtitle, chapters,
+        tags: info.tags.map(name => ({ name, keyword: 'tag:' + name,
+          ...(!/\s/.test(name) ? { searchTerm: 'tag:' + name } : {}) })) }] : [];
+      const relatedSections = await authorSection(this, result.initialBook, info, tags);
+      return { ...info, tags, relatedSections, tagSearchMaxTerms: 8, url: home + path, description: info.subtitle, chapters,
         comments: result.initialBook.comments_count, commentsAvailable: result.initialBook.comments_closed !== true };
     },
     async textChapter(value, chapterId) {
