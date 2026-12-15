@@ -1,0 +1,39 @@
+diff --git a/clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/NovelReader.kt b/clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/NovelReader.kt
+index 45af812..65a4b79 100644
+--- a/clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/NovelReader.kt
++++ b/clients/android/app/src/main/kotlin/com/hentaipark/hentai_park/NovelReader.kt
+@@ -498,15 +498,33 @@ private fun NovelChapter(store: ProgressStore, work: LibraryWork, chapter: Offli
+                             else -> controls = !controls
+                         }
+                     }
++                    // Only a fresh drag that starts at the end can advance a chapter.
++                    val hasNextChapter = remember(work.chapters, chapter.id) {
++                        work.chapters.indexOfFirst { it.id == chapter.id } in 0 until work.chapters.lastIndex
++                    }
++                    val canAdvance by rememberUpdatedState<() -> Boolean> {
++                        scrolling && hasNextChapter && !saving && !autoScroll && selectedRange == null &&
++                            scrollState.layoutInfo.totalItemsCount > 0 &&
++                            !scrollState.canScrollForward
++                    }
++                    val advance by rememberUpdatedState<() -> Unit> { volumeTurn(true) }
+                     val readingArea=Modifier.fillMaxWidth().weight(1f).pointerInput(Unit) {
+                         awaitEachGesture {
+                             val first=awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
++                            var eligible = canAdvance() && !scrollState.isScrollInProgress
+                             var moved=false
+                             do {
+                                 val event=awaitPointerEvent(PointerEventPass.Initial)
+                                 val point=event.changes.firstOrNull { it.id==first.id } ?: break
+                                 if (event.changes.size!=1 || (point.position-first.position).getDistance()>viewConfiguration.touchSlop) moved=true
+-                                if (!point.pressed && !moved && point.uptimeMillis-first.uptimeMillis<viewConfiguration.longPressTimeoutMillis) {
++                                val delta = point.position - first.position
++                                if (event.changes.size != 1 || !canAdvance() ||
++                                    point.uptimeMillis - first.uptimeMillis >= viewConfiguration.longPressTimeoutMillis ||
++                                    delta.y > viewConfiguration.touchSlop) eligible = false
++                                if (!point.pressed && eligible && delta.y <= -64.dp.toPx() &&
++                                    -delta.y > kotlin.math.abs(delta.x) * 1.5f) {
++                                    advance()
++                                } else if (!point.pressed && !moved && point.uptimeMillis-first.uptimeMillis<viewConfiguration.longPressTimeoutMillis) {
+                                     onTap(point.position.x/size.width.coerceAtLeast(1))
+                                 }
+                             } while (event.changes.any { it.pressed })

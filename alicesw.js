@@ -13,6 +13,8 @@
 
   // 旧版保存的是访问令牌字符串。新版将两种令牌一起持久化，避免轮换时分开写入。
   let loginRevision = 0;
+  // 临时故障时保留会话，并避免并发请求反复续期。
+  const retryAfter = new WeakMap();
   const renewals = new WeakMap();
   const validToken = value => typeof value === 'string' && value && !/[\s\x00-\x1f]/.test(value);
   function requireLogin() {
@@ -22,12 +24,16 @@
     if (!session || !validToken(session.refresh)) requireLogin();
     if (session.access !== previous) return;
     if (renewals.has(session)) return renewals.get(session);
+    if (Date.now() < (retryAfter.get(session) || 0))
+      throw Park.error('NETWORK', '登录续期暂时不可用，请稍后重试');
     const task = (async () => {
       const r = await source.http.request({
         url: home + '/api/v1/auth/refresh', method: 'POST', followRedirects: false,
         json: { refresh_token: session.refresh }
       });
-      if ([400, 401, 403].includes(r.status)) {
+      if (r.status === 403 || r.status === 429 || r.status >= 500)
+        throw Park.error('NETWORK', '原站暂时无法续期，请稍后重试');
+      if ([400, 401].includes(r.status)) {
         if (!signingIn && source.store.get('session') === session) {
           source.store.set('session', '');
           await source.store.flush();
@@ -45,7 +51,13 @@
       }
     })();
     renewals.set(session, task);
-    try { await task; } finally { renewals.delete(session); }
+    try {
+      await task;
+      retryAfter.delete(session);
+    } catch (error) {
+      if (['HTTP', 'NETWORK', 'PARSE'].includes(error.code)) retryAfter.set(session, Date.now() + 15000);
+      throw error;
+    } finally { renewals.delete(session); }
   }
   function decode(body) {
     try { return JSON.parse(body); }
@@ -136,7 +148,10 @@
       value = Park.html.unescape(value);
     }
     return value
-      .replace(/\r\n?/g, '\n')
+      .replace(/\r\n?|[\u2028\u2029]/g, '\n')
+      .replace(/[\u200b\ufeff\u2060\u2063\u00ad]/g, '')
+      .replace(/&(?:ensp|emsp|thinsp);/gi, ' ')
+      .replace(/<ruby\b[^>]*>([\s\S]*?)<\/ruby>/gi, (_, text) => text.replace(/<(rt|rp)\b[^>]*>[\s\S]*?<\/\1>/gi, ''))
       .replace(/<!--[\s\S]*?-->/g, '')
       .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
       .replace(/\\?<\/?(?:br|p|div|hr|li|h[1-6]|blockquote|section|article)(?:\s[^<>]*?)?\/?>/gi, '\n')
@@ -183,11 +198,15 @@
       if (row.book_state === 'deleted') continue;
       if (!row.book_no || !row.book_title) fail('书架缺少作品信息');
       const progress = row.reading_progress;
+      const last = Date.parse(row.last_read_at || progress?.updated_at || '');
+      const latest = Date.parse(row.last_chapter_at || '');
+      const notice = !progress && !row.last_read_at ? '未读' :
+        (Number.isFinite(last) && latest > last ? '有更新' : '');
       const chapter = progress?.chapter_display_title || progress?.chapter_title;
       items.push({
         id: number(row.book_no), title: row.book_title, language: 'zh', mediaKind: 'novel',
         authors: row.book_author ? [row.book_author] : [], cover: media(row.book_cover_url),
-        subtitle: chapter ? '上次读到：' + chapter : '', category: '', tags: [],
+        subtitle: [notice, chapter && '上次读到：' + chapter].filter(Boolean).join(' · '), category: '', tags: [],
         uploaded: (sort === 'added' ? row.added_at : sort === 'latest' ? row.last_chapter_at :
           row.last_read_at || progress?.updated_at) || ''
       });
@@ -349,32 +368,58 @@
   }
   const bookTags = new Map();
 
-  // 以随机页为起点，逐页循环，每页单独洗牌。游标只含页码。
+  // 仅在运行时内记住近期页码和书号，不持久化浏览记录。
+  const draws = new Map();
+  function drawState(query) {
+    const now = Date.now();
+    let state = draws.get(query);
+    if (!state || now - state.at > 300000) {
+      if (draws.size >= 12) draws.delete(draws.keys().next().value);
+      state = { at: now, total: 0, recent: [], seen: new Set() };
+      draws.set(query, state);
+    }
+    return state;
+  }
   async function randomBooks(source, req) {
     const page = Number(number(req.page || 1));
     const query = searchQuery('', { ...req.options, sort: 'latest' });
+    const state = drawState(query);
+    const cursor = /^(\d+):(\d+)(?::(\d+))?$/.exec(req.cursor || '');
     let start, total, first;
-    const cursor = /^(\d+):(\d+)$/.exec(req.cursor || '');
     if (cursor && page > 1) {
       start = Number(number(cursor[1]));
       total = Number(number(cursor[2]));
       if (start > total) fail('随机页码无效');
     } else {
-      first = await searchPage(source, 1, query);
-      total = first.total;
-      if (!total) return { items: [], page, hasNext: false };
+      total = state.total;
+      if (!total) {
+        first = await searchPage(source, 1, query);
+        total = first.total;
+        if (!total) return { items: [], page, hasNext: false };
+      }
       start = 1 + Math.floor(Math.random() * total);
+      const recent = new Set(state.recent.slice(-Math.min(8, total - 1)));
+      for (let i = 0; i < recent.size && recent.has(start); i++) start = start % total + 1;
+      if (page === 1) state.seen.clear();
     }
     const index = (start + page - 2) % total + 1;
     const result = index === 1 && first ? first : await searchPage(source, index, query);
-    const items = result.items;
+    state.total = result.total;
+    state.recent.push(index);
+    if (state.recent.length > 8) state.recent.shift();
+    const items = result.items.filter(book => {
+      if (state.seen.has(book.id)) return false;
+      state.seen.add(book.id);
+      return true;
+    });
+    while (state.seen.size > 600) state.seen.delete(state.seen.values().next().value);
     for (let i = items.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [items[i], items[j]] = [items[j], items[i]];
     }
-    return { items, page, hasNext: page < total, cursor: start + ':' + total };
+    const hasNext = page < Math.min(total, result.total);
+    return { items, page, hasNext, cursor: hasNext ? [start, total, page].join(':') : null };
   }
-
   async function related(value, req = {}) {
     const id = number(value), page = Number(number(req.page || 1));
     const internal = await internalId(this, id);
@@ -397,6 +442,7 @@
     return { items, page, hasNext, cursor: hasNext ? number(data.similar_next) : null };
   }
 
+  const authorCache = new Map();
   async function authorSection(source, book, info, tags) {
     const name = info.authors[0];
     if (!name) return [];
@@ -404,7 +450,14 @@
     const keyword = exact ? 'author-id:' + book.author_id : 'author:' + name;
     tags.unshift({ namespace: 'artist', label: '作者作品', tags: [{ name, keyword }] });
     try {
-      const result = await list(source, { page: 1 }, searchQuery(keyword), 4500);
+      if (source.config?.authorPreview === false) return [];
+      let result = authorCache.get(keyword);
+      if (!result || result.expires < Date.now()) {
+        const page = await list(source, { page: 1 }, searchQuery(keyword), 1800);
+        result = { items: page.items, expires: Date.now() + 120000 };
+        if (authorCache.size >= 12) authorCache.delete(authorCache.keys().next().value);
+        authorCache.set(keyword, result);
+      }
       const items = result.items.filter(b => b.id !== info.id && (exact || b.authors.includes(name))).slice(0, 6);
       return items.length ? [{ title: exact ? '作者其他作品' : '同署名作品', items }] : [];
     } catch (error) {
@@ -494,12 +547,13 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '2.0.1', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.0', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '随机找书、章节追更、作品统计、原站书架与登录续期',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
-    settings: [{ key: 'shelfGroup', type: 'text', label: '新收藏分组名称（留空使用原站默认分组）', default: '' }],
+    settings: [{ key: 'authorPreview', type: 'switch', label: '详情页预览作者其他作品', default: true },
+      { key: 'shelfGroup', type: 'text', label: '新收藏分组名称（留空使用原站默认分组）', default: '' }],
     account: {
       type: 'cookies', title: '爱丽丝书屋网页登录', required: false,
       hint: '网页登录会在本机保存访问和刷新令牌，用于自动续期。退出登录会清除两者。',
@@ -535,7 +589,10 @@
     feeds: [
       { key: 'latest', label: '最新' },
       { key: 'categories', label: '分类', options: browseFilters },
-      { key: 'random', label: '随机找书', options: browseFilters.filter(f => f.key !== 'sort') },
+      { key: 'random', label: '随机找书', options: [
+        select('batch', '换一批', { a: 'A', b: 'B', c: 'C' }, 'a'),
+        ...browseFilters.filter(f => f.key !== 'sort')
+      ] },
       ...boards.map(({ key, label, options }) => ({ key, label, options })),
       { key: 'bookshelf', label: '我的书架', options: [
         { key: 'group', type: 'select', label: '书架分组', default: '', dynamic: true, values: [] },
