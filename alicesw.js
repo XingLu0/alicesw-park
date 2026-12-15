@@ -11,20 +11,69 @@
     return source.http.ensureOk(await source.http.get(home + path)).body;
   }
 
-  async function authorized(source, path, token, method = 'GET', body) {
-    if (!token || /[\s\x00-\x1f]/.test(token)) throw Park.error('LOGIN_REQUIRED', '请在原站登录');
-    const r = await source.http.request({
+  // 旧版保存的是访问令牌字符串。新版将两种令牌一起持久化，避免轮换时分开写入。
+  let loginRevision = 0;
+  const renewals = new WeakMap();
+  const validToken = value => typeof value === 'string' && value && !/[\s\x00-\x1f]/.test(value);
+  function requireLogin() {
+    throw Park.error('LOGIN_REQUIRED', '登录已失效，请重新网页登录');
+  }
+  async function renew(source, session, previous, signingIn) {
+    if (!session || !validToken(session.refresh)) requireLogin();
+    if (session.access !== previous) return;
+    if (renewals.has(session)) return renewals.get(session);
+    const task = (async () => {
+      const r = await source.http.request({
+        url: home + '/api/v1/auth/refresh', method: 'POST', followRedirects: false,
+        json: { refresh_token: session.refresh }
+      });
+      if ([400, 401, 403].includes(r.status)) {
+        if (!signingIn && source.store.get('session') === session) {
+          source.store.set('session', '');
+          await source.store.flush();
+        }
+        requireLogin();
+      }
+      const data = decode(source.http.ensureOk(r).body).data;
+      if (!validToken(data?.access_token)) requireLogin();
+      if (!signingIn && source.store.get('session') !== session) requireLogin();
+      session.access = data.access_token;
+      if (validToken(data.refresh_token)) session.refresh = data.refresh_token;
+      if (!signingIn) {
+        source.store.set('session', session);
+        await source.store.flush();
+      }
+    })();
+    renewals.set(session, task);
+    try { await task; } finally { renewals.delete(session); }
+  }
+  function decode(body) {
+    try { return JSON.parse(body); }
+    catch (_) { fail('原站响应格式异常，请检查网络或稍后重试'); }
+  }
+  async function authorized(source, path, token, method = 'GET', body, signingIn = false) {
+    const access = typeof token === 'string' ? token : token?.access;
+    if (!validToken(access)) requireLogin();
+    const request = bearer => source.http.request({
       url: home + path, method,
-      ...(method === 'POST' ? { json: body } : {}),
-      headers: { Authorization: 'Bearer ' + token,
+      ...(body !== undefined ? { json: body } : {}),
+      headers: { Authorization: 'Bearer ' + bearer,
         ...(method === 'GET' && path.startsWith('/api/v1/bookshelf') ? { 'Cache-Control': 'no-cache' } : {})
       }, followRedirects: false
     });
-    if (r.status === 401) throw Park.error('LOGIN_REQUIRED', '登录已失效，请重新登录');
+    let r = await request(access);
+    if (r.status === 401) {
+      await renew(source, token, access, signingIn);
+      if (!signingIn && source.store.get('session') !== token) requireLogin();
+      if (method !== 'GET') fail('登录已续期，请重新确认书架操作');
+      r = await request(token.access);
+    }
+    if (r.status === 401) requireLogin();
+    if (!signingIn && source.store.get('session') !== token) requireLogin();
     if (r.status === 403) throw Park.error('BLOCKED', '原站拒绝访问');
     source.http.ensureOk(r);
     if (method !== 'GET' && !r.body?.trim()) return;
-    const response = JSON.parse(r.body);
+    const response = decode(r.body);
     if (path.startsWith('/api/v1/bookshelf') &&
         (response.error || (response.code != null && ![0, 200, 201, 204].includes(Number(response.code)))))
       fail('原站未接受请求，请检查账号状态');
@@ -34,12 +83,12 @@
   async function optionalAccountData(source, path, token) {
     try { return await authorized(source, path, token); }
     catch (e) {
-      if (['LOGIN_REQUIRED', 'BLOCKED', 'NETWORK', 'HTTP'].includes(e.code) || e instanceof SyntaxError) return null;
+      if (['LOGIN_REQUIRED', 'BLOCKED', 'NETWORK', 'HTTP', 'PARSE'].includes(e.code) || e instanceof SyntaxError) return null;
       throw e;
     }
   }
-  async function profile(source, token) {
-    const user = await authorized(source, '/api/v1/users/me', token);
+  async function profile(source, token, signingIn = false) {
+    const user = await authorized(source, '/api/v1/users/me', token, 'GET', undefined, signingIn);
     if (!user || !(user.id || user.user_no || user.username)) throw Park.error('LOGIN_REQUIRED', '无法确认账号');
     return { loggedIn: true, configured: true, name: String(user.nickname || user.username || '爱丽丝书屋用户') };
   }
@@ -154,12 +203,7 @@
       throw Park.error('CONFIG', '仅支持加入或移出原站书架');
 
     // 网站书架使用内部书籍 ID，不能把公开书号直接用于写入。
-    let internal = bookIds.get(id);
-    if (!internal) {
-      const book = payload(await get(this, '/books/' + id), 'initialBook').result.initialBook;
-      if (number(book.book_no) !== id) fail('作品编号不匹配');
-      internal = number(book.id);
-    }
+    const internal = await internalId(this, id);
     const path = '/api/v1/bookshelf/books/' + internal;
     // 用书架成员查询确认实际归属，不能只看详情页的 in_bookshelf 标记。
     const read = async () => {
@@ -171,21 +215,25 @@
       return entries[0] || null;
     };
     let current = await read();
-    if (write && Boolean(current) !== action.value) {
+    const folder = action.value && action.folder ? number(action.folder) : '';
+    const move = current && folder && String(current.group_id) !== folder;
+    if (write && (Boolean(current) !== action.value || move)) {
       let body;
       if (action.value) {
         const groups = await shelfGroups(this, token);
         const name = String(this.config?.shelfGroup || '').trim();
-        const matches = groups.filter(g => name ? g.name.trim() === name : g.is_default === true);
+        const matches = groups.filter(g => folder ? String(g.id) === folder : name ? g.name.trim() === name : g.is_default === true);
         if (matches.length !== 1) fail('无法确定收藏分组，请检查站点设置中的分组名称');
         const group = matches[0];
-        body = { group_id: group.id, notify: false };
+        body = move ? { group_id: group.id, book_ids: [Number(internal)] } :
+          { group_id: group.id, notify: false };
       }
       if (this.store.get('session', '') !== token) throw Park.error('LOGIN_REQUIRED', '登录状态已变化，请重试');
       // 网络中断时写入可能已生效。只重查状态，不重复提交写操作。
       let writeError;
       try {
-        await authorized(this, path, token, action.value ? 'POST' : 'DELETE', body);
+        if (move) await authorized(this, '/api/v1/bookshelf/books', token, 'PATCH', body);
+        else await authorized(this, path, token, action.value ? 'POST' : 'DELETE', body);
       } catch (error) {
         if (error.code !== 'NETWORK' && error.status !== (action.value ? 409 : 404)) throw error;
         writeError = error;
@@ -200,7 +248,8 @@
         }
       }
     }
-    return [{ type: 'favorite', value: Boolean(current), canUnset: true }];
+    return [{ type: 'favorite', value: Boolean(current), canUnset: true,
+      ...(current?.group_id ? { folder: String(current.group_id) } : {}) }];
   }
 
   function select(key, label, choices, initial = '') {
@@ -269,19 +318,95 @@
     return parts.join('&') || 'sort=relevance';
   }
 
+  function dateOnly(value) {
+    return /^\d{4}-\d{2}-\d{2}/.exec(String(value || ''))?.[0] || '';
+  }
+  function bookSummary(book, chapters, summary) {
+    const stats = [];
+    for (const [key, label] of [['total_words', '字'], ['views_count', '阅读'], ['favorites_count', '收藏']]) {
+      if (Number.isFinite(book[key])) stats.push(book[key] + ' ' + label);
+    }
+    const last = chapters[chapters.length - 1];
+    return [stats.join(' · '), last && '最新章节：' + last.title, summary].filter(Boolean).join('\n');
+  }
+  function remember(id, book, tags) {
+    if (bookIds.size >= 64 && !bookIds.has(id)) {
+      const oldest = bookIds.keys().next().value;
+      bookIds.delete(oldest);
+      bookTags.delete(oldest);
+    }
+    bookIds.set(id, number(book.id));
+    bookTags.set(id, tags);
+  }
+  async function internalId(source, id) {
+    if (!bookIds.has(id)) {
+      const { result, resolve } = payload(await get(source, '/books/' + id), 'initialBook');
+      const info = item(result.initialBook, resolve);
+      if (info.id !== id) fail('作品编号不匹配');
+      remember(id, result.initialBook, info.tags);
+    }
+    return bookIds.get(id);
+  }
+  const bookTags = new Map();
+
+  // 以随机页为起点，逐页循环，每页单独洗牌。游标只含页码。
+  async function randomBooks(source, req) {
+    const page = Number(number(req.page || 1));
+    const query = searchQuery('', { ...req.options, sort: 'latest' });
+    let start, total, first;
+    const cursor = /^(\d+):(\d+)$/.exec(req.cursor || '');
+    if (cursor && page > 1) {
+      start = Number(number(cursor[1]));
+      total = Number(number(cursor[2]));
+      if (start > total) fail('随机页码无效');
+    } else {
+      first = await searchPage(source, 1, query);
+      total = first.total;
+      if (!total) return { items: [], page, hasNext: false };
+      start = 1 + Math.floor(Math.random() * total);
+    }
+    const index = (start + page - 2) % total + 1;
+    const result = index === 1 && first ? first : await searchPage(source, index, query);
+    const items = result.items;
+    for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [items[i], items[j]] = [items[j], items[i]];
+    }
+    return { items, page, hasNext: page < total, cursor: start + ':' + total };
+  }
+
+  const authorBoards = {
+    praise: '最受好评', favorites: '收藏最多', new: '新作者', followers: '粉丝最多', diligent: '勤奋更新'
+  };
+  async function authorRanking(source, req) {
+    const board = req.options?.board || 'praise', page = Number(number(req.page || 1));
+    if (!Object.prototype.hasOwnProperty.call(authorBoards, board)) fail('作者榜类型无效');
+    const period = board === 'new' ? '90d' : '30d';
+    const path = '/api/v1/authors/rankings?board=' + board + '&period=' + period + '&page=' + page + '&page_size=20';
+    const data = decode(await get(source, path)).data;
+    if (data?.board !== board || data.page !== page || !Array.isArray(data.items)) fail('作者榜数据异常');
+    const items = [];
+    for (const author of data.items) {
+      const book = author.books?.find(b => b.book_no && b.title);
+      if (!book) continue;
+      const name = author.name || author.nickname;
+      const row = item({ ...book, author_name: name }, v => typeof v === 'string' ? v : '');
+      const stats = [['works', '部作品'], ['followers', '关注'], ['favorites', '收藏']]
+        .filter(([key]) => Number.isFinite(author[key])).map(([key, unit]) => author[key] + ' ' + unit);
+      items.push({ ...row, rank: author.rank, title: '#' + author.rank + ' ' + name + ' · ' + row.title,
+        subtitle: stats.join(' · ') });
+    }
+    return { items, page, hasNext: data.has_more === true };
+  }
+
   async function related(value, req = {}) {
     const id = number(value), page = Number(number(req.page || 1));
-    let internal = bookIds.get(id);
-    if (!internal) {
-      const book = payload(await get(this, '/books/' + id), 'initialBook').result.initialBook;
-      if (number(book.book_no) !== id) fail('作品编号不匹配');
-      internal = number(book.id);
-    }
+    const internal = await internalId(this, id);
     const cursor = req.cursor ? number(req.cursor) : '';
     if (page > 1 && !cursor) return { items: [], page, hasNext: false };
     const path = '/api/v1/books/' + internal + '/related' +
       (cursor ? '?part=similar&cursor=' + cursor : '');
-    const data = JSON.parse(await get(this, path)).data;
+    const data = decode(await get(this, path)).data;
     if (!Array.isArray(data?.similar)) fail('相关推荐格式异常');
     const seen = new Set([id]), items = [];
     for (const b of data.similar) {
@@ -289,6 +414,9 @@
       seen.add(String(b.book_no));
       items.push(item(b, v => typeof v === 'string' ? v : ''));
     }
+    const tags = new Set(bookTags.get(id) || []);
+    const score = b => b.tags.filter(t => tags.has(t)).length;
+    if (tags.size) items.sort((a, b) => score(b) - score(a));
     const hasNext = items.length > 0 && data.similar_more === true && Number(data.similar_next) > Number(cursor);
     return { items, page, hasNext, cursor: hasNext ? number(data.similar_next) : null };
   }
@@ -311,13 +439,16 @@
   }
 
   async function list(source, req, query, timeout) {
-    const page = Number(number(req.page || 1));
+    const { total, ...result } = await searchPage(source, Number(number(req.page || 1)), query, timeout);
+    return result;
+  }
+  async function searchPage(source, page, query, timeout) {
     const path = '/search?' + query + '&page=' + page;
     const html = timeout ? source.http.ensureOk(await source.http.get(home + path, { timeout })).body : await get(source, path);
     const { result, resolve } = payload(html, 'results');
     const r = result.results;
     if (Number(r.page) !== page || !Array.isArray(r.data)) fail('搜索分页异常');
-    return { items: r.data.map(b => item(b, resolve)), page, hasNext: page < r.total_pages };
+    return { items: r.data.map(b => item(b, resolve)), page, total: Math.min(r.max_page || r.total_pages, r.total_pages), hasNext: page < r.total_pages };
   }
   // 原站作品榜使用运营区块编号，书籍详情仍使用公开书号。
   const periods = { day: '日榜', week: '周榜', month: '月榜', total: '总榜' };
@@ -340,7 +471,7 @@
     if (period && !option?.values.some(v => v.value === period)) throw Park.error('CONFIG', '无效周期');
     const path = '/api/v1/operations/blocks/' + board.block + '/books?page=' + page +
       '&page_size=12' + (period ? '&period=' + period : '');
-    const data = JSON.parse(await get(source, path)).data;
+    const data = decode(await get(source, path)).data;
     if (!Array.isArray(data?.books) || data.page !== page || (data.period || '') !== period) fail('榜单数据异常');
     const items = data.books.map((b, i) => ({
       ...item(b, v => typeof v === 'string' ? v : ''), rank: (page - 1) * data.page_size + i + 1
@@ -370,12 +501,9 @@
   async function comments(value, req = {}) {
     const id = number(value), page = Number(number(req.page || 1));
     const parent = req.parentId ? number(req.parentId) : '';
-    // 公开书号与评论接口的内部 ID 不同。独立运行时也能从详情恢复映射。
-    const { result } = payload(await get(this, '/books/' + id), 'initialBook');
-    if (number(result.initialBook.book_no) !== id) fail('作品编号不匹配');
-    const target = number(result.initialBook.id);
+    const target = await internalId(this, id);
     const path = parent ? '/' + parent + '/replies?' : '?target_type=book&target_id=' + target + '&';
-    const data = JSON.parse(await get(this, '/api/v1/comments' + path + 'page=' + page + '&page_size=20')).data;
+    const data = decode(await get(this, '/api/v1/comments' + path + 'page=' + page + '&page_size=20')).data;
     if (data?.comments_closed) throw Park.error('UNSUPPORTED', '原站已关闭评论');
     if (data?.page !== page || !Array.isArray(data.comments)) fail('评论数据异常');
     const items = [], seen = new Set();
@@ -390,21 +518,24 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '1.7.0', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.0.0', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
-    description: '书架分组与搜索、连载追更、作者与标签订阅、分类推荐和小说阅读',
+    description: '随机找书、作者榜、章节追更、作品统计、原站书架与登录续期',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
     settings: [{ key: 'shelfGroup', type: 'text', label: '新收藏分组名称（留空使用原站默认分组）', default: '' }],
     account: {
       type: 'cookies', title: '爱丽丝书屋网页登录', required: false,
-      hint: '打开原站，点击登录。成功后返回应用，令牌过期时请重新登录。',
+      hint: '网页登录会在本机保存访问和刷新令牌，用于自动续期。退出登录会清除两者。',
       loginUrl: home + '/', cookieUrl: home + '/',
-      localStorageKeys: ['access_token'], requiredCookies: ['access_token'],
+      localStorageKeys: ['access_token', 'refresh_token'], requiredCookies: ['access_token'],
       fields: [{ key: 'access_token', label: '访问令牌', secret: true }],
       async login(values) {
-        const token = String(values.access_token || '').trim();
-        const result = await profile(this, token);
+        const revision = ++loginRevision;
+        const token = { access: String(values.access_token || '').trim(),
+          refresh: String(values.refresh_token || '').trim() };
+        const result = await profile(this, token, true);
+        if (revision !== loginRevision) requireLogin();
         this.store.set('session', token);
         await this.store.flush();
         return { name: result.name };
@@ -419,6 +550,7 @@
         }
       },
       async logout() {
+        loginRevision++;
         this.store.set('session', '');
         await this.store.flush();
       }
@@ -427,6 +559,8 @@
     feeds: [
       { key: 'latest', label: '最新' },
       { key: 'categories', label: '分类', options: browseFilters },
+      { key: 'random', label: '随机找书', options: browseFilters.filter(f => f.key !== 'sort') },
+      { key: 'authors', label: '作者榜', options: [select('board', '榜单', authorBoards, 'praise')] },
       ...boards.map(({ key, label, options }) => ({ key, label, options })),
       { key: 'bookshelf', label: '我的书架', options: [
         { key: 'group', type: 'select', label: '书架分组', default: '', dynamic: true, values: [] },
@@ -435,8 +569,18 @@
       ] }
     ],
     rankings: boards.map(({ key, label }) => ({ key, label, feed: key, category: 'novel', section: 'site', metric: label })),
+    favoriteTarget: true,
+    async favoriteFolders() {
+      const groups = await shelfGroups(this, this.store.get('session', ''));
+      return groups.map(g => ({ id: String(g.id), name: g.name }));
+    },
+    favorites(req = {}) {
+      return bookshelf(this, { page: req.page, options: { group: req.folder } });
+    },
     interaction, searchFilters, filterOptions, related,
     feed(key, req = {}) {
+      if (key === 'random') return randomBooks(this, req);
+      if (key === 'authors') return authorRanking(this, req);
       if (key === 'categories') return list(this, req, searchQuery('', req.options));
       if (key === 'bookshelf') return bookshelf(this, req);
       return key === 'latest' ? list(this, req, 'sort=latest') : boardPage(this, key, req);
@@ -453,10 +597,13 @@
       const { result, resolve } = payload(await get(this, path), 'initialBook');
       const info = item(result.initialBook, resolve);
       if (info.id !== id) fail('作品编号不匹配');
-      if (bookIds.size >= 64) bookIds.delete(bookIds.keys().next().value);
-      bookIds.set(id, number(result.initialBook.id));
+      remember(id, result.initialBook, info.tags);
       const pathList = '/api/v1/books/' + number(result.initialBook.id) + '/chapters?page=1&page_size=100';
       const token = this.store.get('session', '');
+      const tags = info.tags.length ? [{ namespace: 'tag', label: '标签',
+        tags: info.tags.map(name => ({ name, keyword: 'tag:' + name,
+          ...(!/\s/.test(name) ? { searchTerm: 'tag:' + name } : {}) })) }] : [];
+      const preview = authorSection(this, result.initialBook, info, tags).catch(error => ({ error }));
       const complete = rows => Array.isArray(rows) && rows.length > 0 &&
         rows.length >= Number(result.initialChapterTotal || 0);
       let data = token ? await optionalAccountData(this, pathList, token) : null;
@@ -464,15 +611,18 @@
       if (!complete(data) && result.initialChapterTotal && complete(result.initialChapters)) {
         data = result.initialChapters.slice().sort((a, b) => a.chapter_index - b.chapter_index);
       }
-      if (!complete(data)) data = JSON.parse(await get(this, pathList)).data;
+      if (!complete(data)) data = decode(await get(this, pathList)).data;
       if (!complete(data)) fail('目录为空或不完整');
-      const chapters = data.map(c => ({ id: number(c.chapter_no),
-        title: (c.is_free === false && !c.is_unlocked ? '🔒 ' : '') + (c.display_title || c.title) }));
-      const tags = info.tags.length ? [{ namespace: 'tag', label: '标签',
-        tags: info.tags.map(name => ({ name, keyword: 'tag:' + name,
-          ...(!/\s/.test(name) ? { searchTerm: 'tag:' + name } : {}) })) }] : [];
-      const relatedSections = await authorSection(this, result.initialBook, info, tags);
-      return { ...info, tags, relatedSections, tagSearchMaxTerms: 8, url: home + path, description: info.subtitle, chapters,
+      const chapters = data.map(c => {
+        const updated = dateOnly(c.updated_at), published = dateOnly(c.published_at);
+        const date = updated ? '更新 ' + updated : published ? '发布 ' + published : '';
+        const locked = c.is_free === false && !c.is_unlocked && !c.is_purchased;
+        return { id: number(c.chapter_no), title: (locked ? '🔒 ' : '') +
+          (c.display_title || c.title) + (date ? ' · ' + date : '') };
+      });
+      const relatedSections = await preview;
+      if (relatedSections.error) throw relatedSections.error;
+      return { ...info, tags, relatedSections, tagSearchMaxTerms: 8, url: home + path, description: bookSummary(result.initialBook, chapters, info.subtitle), chapters,
         comments: result.initialBook.comments_count, commentsAvailable: result.initialBook.comments_closed !== true };
     },
     async textChapter(value, chapterId) {
@@ -481,7 +631,7 @@
       const path = '/api/v1/chapters/' + cid;
       let data, content, title;
       try {
-        data = token ? await authorized(this, path, token) : JSON.parse(await get(this, path)).data;
+        data = token ? await authorized(this, path, token) : decode(await get(this, path)).data;
       } catch (e) {
         if (!['LOGIN_REQUIRED', 'BLOCKED', 'NETWORK', 'HTTP', 'NOT_FOUND', 'PARSE'].includes(e.code) && !(e instanceof SyntaxError)) throw e;
       }
@@ -494,8 +644,7 @@
         if (!internal) {
           // 从历史直接进入章节时，运行时可能还没有加载过目录。
           try {
-            const book = payload(await get(this, '/books/' + id), 'initialBook').result.initialBook;
-            if (String(book.book_no) === id) internal = number(book.id);
+            internal = await internalId(this, id);
           } catch (e) {
             if (!['NETWORK', 'HTTP', 'PARSE', 'NOT_FOUND', 'BLOCKED'].includes(e.code) && !(e instanceof SyntaxError)) throw e;
           }
