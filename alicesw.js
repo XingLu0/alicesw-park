@@ -387,59 +387,72 @@
   }
   const bookTags = new Map();
 
-  // 仅在运行时内记住近期页码和书号，不持久化浏览记录。
+  // 同筛选的首页共用一次抽取。翻页不延长首页有效期。
   const draws = new Map();
-  function drawState(query) {
-    const now = Date.now();
-    for (const [key, entry] of draws) if (now - entry.at > 300000) draws.delete(key);
-    let state = draws.get(query);
-    if (!state) {
-      if (draws.size >= 4) draws.delete(draws.keys().next().value);
-      state = { at: now, total: 0, recent: [], seen: new Set() };
-      draws.set(query, state);
-    }
-    return state;
-  }
   async function randomBooks(source, req) {
     const page = Number(number(req.page || 1));
     const query = searchQuery('', { ...req.options, sort: 'latest' });
-    const state = drawState(query);
-    const cursor = /^(\d+):(\d+)(?::(\d+))?$/.exec(req.cursor || '');
-    let start, total, first;
-    if (cursor && page > 1) {
-      start = Number(number(cursor[1]));
-      total = Number(number(cursor[2]));
-      if (start > total) fail('随机页码无效');
-    } else {
-      total = state.total;
-      if (!total) {
-        first = await searchPage(source, 1, query);
-        total = first.total;
-        if (!total) return { items: [], page, hasNext: false };
-      }
+    const now = Date.now();
+    const previous = draws.get(query);
+    for (const [key, entry] of draws) if (entry.expires <= now) draws.delete(key);
+    if (page > 1) {
+      const cursor = req.cursor || (await previous?.first)?.cursor;
+      if (!cursor) return { items: [], page, hasNext: false };
+      return drawPage(source, query, page, cursor);
+    }
+    const cached = draws.get(query);
+    if (cached) return cached.first;
+
+    if (draws.size >= 4) draws.delete(draws.keys().next().value);
+    const entry = { expires: Infinity };
+    draws.set(query, entry);
+    try {
+      entry.first = drawPage(source, query, 1, null, previous?.start);
+      const result = await entry.first;
+      entry.start = Number(result.cursor?.split(':')[0]);
+      entry.expires = Date.now() + 300000;
+      return result;
+    } catch (error) {
+      if (draws.get(query) === entry) draws.delete(query);
+      throw error;
+    }
+  }
+  async function drawPage(source, query, page, cursor, previousStart) {
+    let start, total, first, last = '', prior = '';
+    if (page === 1) {
+      first = await searchPage(source, 1, query);
+      total = first.total;
+      if (!total) return { items: [], page, hasNext: false };
       start = 1 + Math.floor(Math.random() * total);
-      const recent = new Set(state.recent.slice(-Math.min(8, total - 1)));
-      for (let i = 0; i < recent.size && recent.has(start); i++) start = start % total + 1;
-      if (page === 1) state.seen.clear();
+      if (start === previousStart) start = start % total + 1;
+    } else {
+      const parts = String(cursor || '').split(':');
+      start = Number(number(parts[0]));
+      total = Number(number(parts[1]));
+      if (start > total) fail('随机页码无效');
+      if (Number(parts[2]) === page - 1) {
+        last = parts[3] || '';
+        prior = parts[4] || '';
+      }
     }
     const index = (start + page - 2) % total + 1;
     const result = index === 1 && first ? first : await searchPage(source, index, query);
-    state.total = result.total;
-    state.recent.push(index);
-    if (state.recent.length > 8) state.recent.shift();
+    // 仅在请求下一页时使用前两页的书号。预加载和重试不会改变其他页的去重结果。
+    const seen = new Set([last, prior].flatMap(ids => ids ? ids.split(',').slice(0, 30) : []));
     const items = result.items.filter(book => {
-      if (state.seen.has(book.id)) return false;
-      state.seen.add(book.id);
+      if (seen.has(book.id)) return false;
+      seen.add(book.id);
       return true;
     });
-    while (state.seen.size > 600) state.seen.delete(state.seen.values().next().value);
+    const ids = items.slice(0, 30).map(book => book.id).join(',');
     for (let i = items.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [items[i], items[j]] = [items[j], items[i]];
     }
     const hasNext = page < Math.min(total, result.total);
-    return { items, page, hasNext, cursor: hasNext ? [start, total, page].join(':') : null };
+    return { items, page, hasNext, cursor: hasNext ? [start, total, page, ids, last].join(':') : null };
   }
+
   async function related(value, req = {}) {
     const id = number(value), page = Number(number(req.page || 1));
     const internal = await internalId(this, id);
@@ -577,7 +590,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.2', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.3', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '随机找书、章节追更、作品统计、原站书架与登录续期',
@@ -620,7 +633,6 @@
       { key: 'latest', label: '最新' },
       { key: 'categories', label: '分类', options: browseFilters },
       { key: 'random', label: '随机找书', options: [
-        select('batch', '换一批', { a: 'A', b: 'B', c: 'C' }, 'a'),
         ...browseFilters.filter(f => f.key !== 'sort')
       ] },
       ...boards.map(({ key, label, options }) => ({ key, label, options })),
