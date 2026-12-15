@@ -375,30 +375,6 @@
     return { items, page, hasNext: page < total, cursor: start + ':' + total };
   }
 
-  const authorBoards = {
-    praise: '最受好评', favorites: '收藏最多', new: '新作者', followers: '粉丝最多', diligent: '勤奋更新'
-  };
-  async function authorRanking(source, req) {
-    const board = req.options?.board || 'praise', page = Number(number(req.page || 1));
-    if (!Object.prototype.hasOwnProperty.call(authorBoards, board)) fail('作者榜类型无效');
-    const period = board === 'new' ? '90d' : '30d';
-    const path = '/api/v1/authors/rankings?board=' + board + '&period=' + period + '&page=' + page + '&page_size=20';
-    const data = decode(await get(source, path)).data;
-    if (data?.board !== board || data.page !== page || !Array.isArray(data.items)) fail('作者榜数据异常');
-    const items = [];
-    for (const author of data.items) {
-      const book = author.books?.find(b => b.book_no && b.title);
-      if (!book) continue;
-      const name = author.name || author.nickname;
-      const row = item({ ...book, author_name: name }, v => typeof v === 'string' ? v : '');
-      const stats = [['works', '部作品'], ['followers', '关注'], ['favorites', '收藏']]
-        .filter(([key]) => Number.isFinite(author[key])).map(([key, unit]) => author[key] + ' ' + unit);
-      items.push({ ...row, rank: author.rank, title: '#' + author.rank + ' ' + name + ' · ' + row.title,
-        subtitle: stats.join(' · ') });
-    }
-    return { items, page, hasNext: data.has_more === true };
-  }
-
   async function related(value, req = {}) {
     const id = number(value), page = Number(number(req.page || 1));
     const internal = await internalId(this, id);
@@ -518,10 +494,10 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '2.0.0', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.0.1', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
-    description: '随机找书、作者榜、章节追更、作品统计、原站书架与登录续期',
+    description: '随机找书、章节追更、作品统计、原站书架与登录续期',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
     settings: [{ key: 'shelfGroup', type: 'text', label: '新收藏分组名称（留空使用原站默认分组）', default: '' }],
     account: {
@@ -560,7 +536,6 @@
       { key: 'latest', label: '最新' },
       { key: 'categories', label: '分类', options: browseFilters },
       { key: 'random', label: '随机找书', options: browseFilters.filter(f => f.key !== 'sort') },
-      { key: 'authors', label: '作者榜', options: [select('board', '榜单', authorBoards, 'praise')] },
       ...boards.map(({ key, label, options }) => ({ key, label, options })),
       { key: 'bookshelf', label: '我的书架', options: [
         { key: 'group', type: 'select', label: '书架分组', default: '', dynamic: true, values: [] },
@@ -580,7 +555,6 @@
     interaction, searchFilters, filterOptions, related,
     feed(key, req = {}) {
       if (key === 'random') return randomBooks(this, req);
-      if (key === 'authors') return authorRanking(this, req);
       if (key === 'categories') return list(this, req, searchQuery('', req.options));
       if (key === 'bookshelf') return bookshelf(this, req);
       return key === 'latest' ? list(this, req, 'sort=latest') : boardPage(this, key, req);
