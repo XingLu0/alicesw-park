@@ -21,13 +21,6 @@
 
 安卓原版的上下滚动模式可以在阅读设置中打开「点击翻页」。到章末后点正文右侧四分之一区域可进入下一章，也可开启「音量键翻页」。JS 插件没有触摸事件接口，无法修改原版阅读器的滑动手势。
 
-可选的 [Android 章末上滑补丁](android-scroll-next.patch) 面向自行编译客户端的用户。它适用于所有小说。在章末再次单指上滑至少 64 dp 松手，使用阅读器原有的保存进度和下一章逻辑。到达底部时不会自动跳转，长按选字、多指操作和最后一章不触发。章节间仍会加载，不能无缝拼接。
-
-补丁基于 [Hentai-Park 9a4bc37](https://github.com/twobirdsfly/Hentai-Park/tree/9a4bc37551c4b20973a36b868ae9648a95ee74c0)。把补丁放在对应版本的源码根目录，在该目录执行以下命令，再按[安卓构建说明](https://github.com/twobirdsfly/Hentai-Park/blob/9a4bc37551c4b20973a36b868ae9648a95ee74c0/docs/DEVELOPMENT.md)编译。已验证补丁可应用，未编译或真机验证。
-
-    git apply --check android-scroll-next.patch
-    git apply android-scroll-next.patch
-
 ### 其他优化
 
 - 作者预览缓存两分钟，等待上限缩短至 1.8 秒。在书源设置中可以关闭「详情页预览作者其他作品」，仍可点击作者名检索。
