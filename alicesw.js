@@ -143,6 +143,7 @@
   }
   // 正文与简介可能混用纯文本、HTML 和转义后的换行标签。
   function readingText(text) {
+    if (!/[<&\r\u2028\u2029\u200b\ufeff\u2060\u2063\u00ad]/.test(text)) return text.trim();
     let value = text;
     for (let i = 0; i < 2 && value.includes('&'); i++) {
       value = Park.html.unescape(value);
@@ -286,6 +287,7 @@
     select('scope', '搜索范围', { '': '全部', title: '书名', author: '作者',
       tag: '标签 · 全部匹配', tag_any: '标签 · 任意匹配' }), ...browseFilters
   ];
+  let categoryOptions, categoryExpiry = 0;
   async function filterOptions({ filter, feed }) {
     if (feed === 'bookshelf' && filter === 'group') {
       const groups = await shelfGroups(this, this.store.get('session', ''));
@@ -293,11 +295,14 @@
         ...groups.map(g => ({ value: String(g.id), label: g.name }))];
     }
     if (filter !== 'category') return [];
+    if (Date.now() < categoryExpiry) return categoryOptions;
     const { result } = payload(await get(this, '/search'), 'results');
     const categories = result.categories?.filter(c => c.is_active !== false && c.name);
     if (!categories?.length) fail('未找到原站分类');
-    return [{ value: '', label: '全部分类' },
+    categoryOptions = [{ value: '', label: '全部分类' },
       ...categories.map(c => ({ value: number(c.id), label: c.name }))];
+    categoryExpiry = Date.now() + 120000;
+    return categoryOptions;
   }
   function searchQuery(word, filters = {}) {
     const parts = [];
@@ -372,9 +377,10 @@
   const draws = new Map();
   function drawState(query) {
     const now = Date.now();
+    for (const [key, entry] of draws) if (now - entry.at > 300000) draws.delete(key);
     let state = draws.get(query);
-    if (!state || now - state.at > 300000) {
-      if (draws.size >= 12) draws.delete(draws.keys().next().value);
+    if (!state) {
+      if (draws.size >= 4) draws.delete(draws.keys().next().value);
       state = { at: now, total: 0, recent: [], seen: new Set() };
       draws.set(query, state);
     }
@@ -451,14 +457,16 @@
     tags.unshift({ namespace: 'artist', label: '作者作品', tags: [{ name, keyword }] });
     try {
       if (source.config?.authorPreview === false) return [];
+      const now = Date.now();
+      for (const [key, entry] of authorCache) if (entry.expires <= now) authorCache.delete(key);
       let result = authorCache.get(keyword);
-      if (!result || result.expires < Date.now()) {
-        const page = await list(source, { page: 1 }, searchQuery(keyword), 1800);
+      if (!result) {
+        const page = await searchPage(source, 1, searchQuery(keyword), { name: exact ? '' : name });
         result = { items: page.items, expires: Date.now() + 120000 };
-        if (authorCache.size >= 12) authorCache.delete(authorCache.keys().next().value);
+        if (authorCache.size >= 6) authorCache.delete(authorCache.keys().next().value);
         authorCache.set(keyword, result);
       }
-      const items = result.items.filter(b => b.id !== info.id && (exact || b.authors.includes(name))).slice(0, 6);
+      const items = result.items.filter(b => b.id !== info.id).slice(0, 6);
       return items.length ? [{ title: exact ? '作者其他作品' : '同署名作品', items }] : [];
     } catch (error) {
       // 作者搜索不可用时仍可打开目录，通过作者标签重试。
@@ -467,17 +475,25 @@
     }
   }
 
-  async function list(source, req, query, timeout) {
-    const { total, ...result } = await searchPage(source, Number(number(req.page || 1)), query, timeout);
+  async function list(source, req, query) {
+    const { total, ...result } = await searchPage(source, Number(number(req.page || 1)), query);
     return result;
   }
-  async function searchPage(source, page, query, timeout) {
+  async function searchPage(source, page, query, preview) {
     const path = '/search?' + query + '&page=' + page;
-    const html = timeout ? source.http.ensureOk(await source.http.get(home + path, { timeout })).body : await get(source, path);
+    const html = preview ? source.http.ensureOk(await source.http.get(home + path, { timeout: 1800 })).body : await get(source, path);
     const { result, resolve } = payload(html, 'results');
     const r = result.results;
     if (Number(r.page) !== page || !Array.isArray(r.data)) fail('搜索分页异常');
-    return { items: r.data.map(b => item(b, resolve)), page, total: Math.min(r.max_page || r.total_pages, r.total_pages), hasNext: page < r.total_pages };
+    const items = [];
+    for (const book of r.data) {
+      const entry = item(book, resolve);
+      if (preview?.name && !entry.authors.includes(preview.name)) continue;
+      items.push(entry);
+      // 缓存多留一本，打开同作者的其他作品时仍可排除当前书。
+      if (preview && items.length === 7) break;
+    }
+    return { items, page, total: Math.min(r.max_page || r.total_pages, r.total_pages), hasNext: page < r.total_pages };
   }
   // 原站作品榜使用运营区块编号，书籍详情仍使用公开书号。
   const periods = { day: '日榜', week: '周榜', month: '月榜', total: '总榜' };
@@ -547,7 +563,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.0', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.1', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '随机找书、章节追更、作品统计、原站书架与登录续期',
@@ -623,7 +639,7 @@
       return list(this, req, searchQuery(word, req.filters));
     },
     comments,
-    async detail(value) {
+    async detail(value, chaptersOnly = false) {
       const id = number(value), path = '/books/' + id;
       const { result, resolve } = payload(await get(this, path), 'initialBook');
       const info = item(result.initialBook, resolve);
@@ -634,7 +650,7 @@
       const tags = info.tags.length ? [{ namespace: 'tag', label: '标签',
         tags: info.tags.map(name => ({ name, keyword: 'tag:' + name,
           ...(!/\s/.test(name) ? { searchTerm: 'tag:' + name } : {}) })) }] : [];
-      const preview = authorSection(this, result.initialBook, info, tags).catch(error => ({ error }));
+      const preview = chaptersOnly === true ? null : authorSection(this, result.initialBook, info, tags).catch(error => ({ error }));
       const complete = rows => Array.isArray(rows) && rows.length > 0 &&
         rows.length >= Number(result.initialChapterTotal || 0);
       let data = token ? await optionalAccountData(this, pathList, token) : null;
@@ -651,6 +667,7 @@
         return { id: number(c.chapter_no), title: (locked ? '🔒 ' : '') +
           (c.display_title || c.title) + (date ? ' · ' + date : '') };
       });
+      if (chaptersOnly === true) return { id, title: info.title, chapters };
       const relatedSections = await preview;
       if (relatedSections.error) throw relatedSections.error;
       return { ...info, tags, relatedSections, tagSearchMaxTerms: 8, url: home + path, description: bookSummary(result.initialBook, chapters, info.subtitle), chapters,
@@ -707,5 +724,13 @@
       { key: 'filter', label: '作者或标签', hint: '从详情页标签菜单添加' },
       { key: 'search', label: '搜索关键词', hint: '输入要关注的关键词' }
     ], searchFilters: { sort: 'newest' } });
+    // 只在本次追更检查中替换详情入口，避免影响同时打开的详情页。
+    const updates = Park.__pending.updateSubscriptions;
+    const check = updates.check;
+    updates.check = function (target, options) {
+      if (target.dimension !== 'work') return check.call(this, target, options);
+      const context = Object.create(this, { detail: { value: id => this.detail(id, true) } });
+      return check.call(context, target, options);
+    };
   }
 })();
