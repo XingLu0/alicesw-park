@@ -7,8 +7,19 @@
     if (!/^[1-9]\d{0,14}$/.test(String(value))) throw Park.error('NOT_FOUND', '编号无效');
     return String(value);
   }
+  // 只对读取补发一次。取消、限流和要求等待的响应直接交给原有流程。
+  async function readWithRetry(send) {
+    try {
+      const response = await send();
+      if (![408, 500, 502, 503, 504].includes(response.status) ||
+          Object.keys(response.headers || {}).some(key => key.toLowerCase() === 'retry-after')) return response;
+    } catch (error) {
+      if (error.code !== 'NETWORK' && error.code !== 'TIMEOUT') throw error;
+    }
+    return send();
+  }
   async function get(source, path) {
-    return source.http.ensureOk(await source.http.get(home + path)).body;
+    return source.http.ensureOk(await readWithRetry(() => source.http.get(home + path))).body;
   }
 
   // 旧版保存的是访问令牌字符串。新版将两种令牌一起持久化，避免轮换时分开写入。
@@ -73,7 +84,10 @@
         ...(method === 'GET' && path.startsWith('/api/v1/bookshelf') ? { 'Cache-Control': 'no-cache' } : {})
       }, followRedirects: false
     });
-    let r = await request(access);
+    let r = method === 'GET' ? await readWithRetry(() => {
+      if (!signingIn && source.store.get('session') !== token) requireLogin();
+      return request(access);
+    }) : await request(access);
     if (r.status === 401) {
       await renew(source, token, access, signingIn);
       if (!signingIn && source.store.get('session') !== token) requireLogin();
@@ -563,7 +577,7 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.1', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.2', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '随机找书、章节追更、作品统计、原站书架与登录续期',

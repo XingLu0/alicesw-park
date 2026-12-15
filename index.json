@@ -5,11 +5,11 @@
     {
       "key": "alicesw",
       "name": "爱丽丝书屋",
-      "version": "2.1.1",
+      "version": "2.1.2",
       "minAppVersion": "0.9.2",
       "description": "随机找书、章节追更、作品统计、原站书架与登录续期",
       "file": "alicesw.min.js",
-      "sha256": "d3608c64e0b290698ec17f713be0b7b6f14de0b2df88a5080b74ef494c5b3e6e",
+      "sha256": "c31d042269c424a50102dfa75a57b44f3c2173e9f8bfabd1864f3f5f0c16546c",
       "apiVersion": 2
     }
   ]
