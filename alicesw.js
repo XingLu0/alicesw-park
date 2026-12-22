@@ -589,8 +589,116 @@
       page < data.total_pages && data.has_more !== false };
   }
 
+  // 仅测试阅读请求。浏览器由宿主管理站点 Cookie，不转发插件的令牌。
+  function readerBlocked() {
+    throw Park.error('BLOCKED', '原站限制书源读取正文，请用浏览器打开原站阅读');
+  }
+  async function browserRead(source, path, document) {
+    const url = home + path;
+    const response = await source.http.get(url, {
+      mode: 'browser', origin: home, timeout: 18000,
+      ...(document ? { document: true } : { headers: { Accept: 'application/json' } })
+    });
+    if (response.status === 403 || response.status === 451) readerBlocked();
+    const target = Park.url.site(source, response.url || url);
+    if (!target || target.origin !== home) throw Park.error('BLOCKED', '阅读页跳转到其他站点');
+    if (response.status === 401 || /^\/(?:login|signin|auth)(?:\/|$)/.test(target.pathname))
+      throw Park.error('LOGIN_REQUIRED', '原站要求登录后阅读');
+    if (target.pathname.replace(/\/$/, '') !== path) fail('原站未返回所选章节');
+    if (response.status === 429) throw Park.error('HTTP', '原站请求过多，请稍后重试', { status: 429 });
+    return source.http.ensureOk(response).body;
+  }
+
+  function chapterText(title, content) {
+    if (typeof content !== 'string') fail('正文格式异常');
+    const paragraphs = readingText(content).split('\n').map(p => p.trim()).filter(Boolean);
+    if (/^打赏\s+评论$/.test(paragraphs[paragraphs.length - 1])) paragraphs.pop();
+    if (!paragraphs.length) fail('正文为空或受限');
+    return { title: typeof title === 'string' ? title : '', paragraphs };
+  }
+
+  // 动态页面没有章节数据时，只接受明确的正文容器和经原站目录核实的完整免费章。
+  async function renderedChapter(source, html, id, cid) {
+    if (!/<article\b|chapter-content|reader-content|articleBody/i.test(html)) return null;
+    const doc = Park.html.parse(html);
+    const node = doc.querySelector('[itemprop="articleBody"], #chapter-content, .chapter-content, #reader-content, .reader-content')
+      || doc.querySelector('main article');
+    if (!node || node.closest('[hidden], [aria-hidden="true"]') ||
+        node.querySelector('[hidden], [aria-hidden="true"], form, [data-preview]')) return null;
+    const title = Park.html.text(node.querySelector('h1,h2') || doc.querySelector('main h1, main h2'));
+    if (!title) return null;
+    const body = node.cloneNode(true);
+    for (const el of body.querySelectorAll('header, footer, h1, h2, nav, aside, button, script, style')) el.remove();
+    const lines = Park.html.paragraphs(body);
+    if (!lines.length) return null;
+    const internal = await internalId(source, id);
+    const catalog = decode(await get(source, '/api/v1/books/' + internal + '/chapters?page=1&page_size=100')).data;
+    const c = Array.isArray(catalog) && catalog.find(row => String(row.chapter_no) === cid);
+    if (!c || String(c.book_id) !== internal || c.is_free !== true) return null;
+    if (![c.title, c.display_title].some(t => typeof t === 'string' && t.trim() === title)) return null;
+    const count = Number(c.word_count);
+    const text = lines.join('\n');
+    if (!(count > 0) || Array.from(text.replace(/\s/g, '')).length !== count) return null;
+    return chapterText(title, text);
+  }
+
+  async function pageChapter(source, html, id, cid) {
+    // 原站也可能以 HTTP 200 返回错误页。只检查页面提示，不扫描小说正文或站点脚本。
+    let page;
+    try {
+      page = payload(html, 'chapter');
+    } catch (error) {
+      if (error.code !== 'PARSE' && !(error instanceof SyntaxError)) throw error;
+      const visible = html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '').replace(/<[^>]*>/g, ' ');
+      if (/请使用浏览器访问本站|BOOK_SOURCE_BLOCKED|本章暂不可读|访问受限/.test(visible)) readerBlocked();
+      if (/请先?登录后阅读/.test(visible)) throw Park.error('LOGIN_REQUIRED', '原站要求登录后阅读');
+      return renderedChapter(source, html, id, cid);
+    }
+    const { result, resolve } = page;
+    const c = result.chapter;
+    if (number(result.book?.book_no) !== id || number(c.chapter_no) !== cid) fail('章节与作品不匹配');
+    if (c.can_read === false || result.can_read === false || c.is_preview === true || result.is_preview === true)
+      throw Park.error('BLOCKED', '请在原站确认本章阅读权限');
+    if (c.can_read !== true && result.can_read !== true) return null;
+    const text = resolve(c.content) || resolve(result.content);
+    return text.trim() ? chapterText(resolve(c.display_title) || resolve(c.title), text) : null;
+  }
+
+  async function readChapter(source, id, cid) {
+    const path = '/api/v1/chapters/' + cid;
+    const session = source.store.get('session', '');
+    let data;
+    try {
+      // Android 的 document 请求会在站点隔离的 WebView 内打开本章。
+      const html = await browserRead(source, '/read/' + cid, true);
+      const chapter = await pageChapter(source, html, id, cid);
+      if (source.store.get('session', '') !== session) requireLogin();
+      if (chapter) return chapter;
+      // 页面只有前端框架时，使用同一站点的浏览器会话读取 JSON。
+      const reply = decode(await browserRead(source, path, false));
+      if (reply?.code === 'BOOK_SOURCE_BLOCKED' || reply?.error === '请使用浏览器访问本站阅读') readerBlocked();
+      if (reply?.error) fail('原站未能提供本章正文');
+      data = reply?.data;
+    } catch (error) {
+      // 仅在原站要求登录时使用本插件已验证的账号。明确拒绝、限流和取消均直接结束。
+      if (error.code !== 'LOGIN_REQUIRED' || !session || source.store.get('session') !== session) throw error;
+      data = await authorized(source, path, session);
+    }
+    if (source.store.get('session', '') !== session) requireLogin();
+    if (data?.can_read === false || data?.chapter?.can_read === false ||
+        data?.is_preview === true || data?.chapter?.is_preview === true)
+      throw Park.error(session ? 'BLOCKED' : 'LOGIN_REQUIRED', '请在原站确认本章阅读权限');
+    if (!data?.chapter || data.can_read !== true || typeof data.content !== 'string' || !data.content.trim())
+      fail('原站没有返回可阅读的完整正文');
+    const c = data.chapter;
+    if (number(c.chapter_no) !== cid) fail('章节编号不匹配');
+    if (number(c.book_id) !== await internalId(source, id)) fail('章节与作品不匹配');
+    if (source.store.get('session', '') !== session) requireLogin();
+    return chapterText(c.display_title || c.title, data.content);
+  }
+
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.3', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.4', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '随机找书、章节追更、作品统计、原站书架与登录续期',
@@ -700,48 +808,7 @@
         comments: result.initialBook.comments_count, commentsAvailable: result.initialBook.comments_closed !== true };
     },
     async textChapter(value, chapterId) {
-      const id = number(value), cid = number(chapterId);
-      const token = this.store.get('session', '');
-      const path = '/api/v1/chapters/' + cid;
-      let data, content, title;
-      try {
-        data = token ? await authorized(this, path, token) : decode(await get(this, path)).data;
-      } catch (e) {
-        if (!['LOGIN_REQUIRED', 'BLOCKED', 'NETWORK', 'HTTP', 'NOT_FOUND', 'PARSE'].includes(e.code) && !(e instanceof SyntaxError)) throw e;
-      }
-      if (data?.chapter) {
-        if (number(data.chapter.chapter_no) !== cid) fail('章节编号不匹配');
-        if (data.can_read === false) throw Park.error(token ? 'BLOCKED' : 'LOGIN_REQUIRED', '原站未开放本章阅读');
-      }
-      if (data?.chapter && data.can_read === true && typeof data.content === 'string' && data.content.trim()) {
-        let internal = bookIds.get(id);
-        if (!internal) {
-          // 从历史直接进入章节时，运行时可能还没有加载过目录。
-          try {
-            internal = await internalId(this, id);
-          } catch (e) {
-            if (!['NETWORK', 'HTTP', 'PARSE', 'NOT_FOUND', 'BLOCKED'].includes(e.code) && !(e instanceof SyntaxError)) throw e;
-          }
-        }
-        if (internal) {
-          if (number(data.chapter.book_id) !== internal) fail('章节与作品不匹配');
-          title = data.chapter.display_title || data.chapter.title;
-          content = data.content;
-        }
-      }
-      if (!content) {
-        const { result, resolve } = payload(await get(this, '/read/' + cid), 'chapter');
-        const c = result.chapter;
-        if (number(result.book.book_no) !== id || number(c.chapter_no) !== cid) fail('章节与作品不匹配');
-        if (c.can_read !== true) throw Park.error('LOGIN_REQUIRED', '请登录后检查阅读权限');
-        title = resolve(c.title);
-        content = resolve(c.content);
-      }
-      if (typeof content !== 'string') fail('正文格式异常');
-      const paragraphs = readingText(content).split('\n').map(p => p.trim()).filter(Boolean);
-      if (/^打赏\s+评论$/.test(paragraphs[paragraphs.length - 1])) paragraphs.pop();
-      if (!paragraphs.length) fail('正文为空或受限');
-      return { title, paragraphs };
+      return readChapter(this, number(value), number(chapterId));
     }
   });
   if (typeof Park.enableUpdateSubscriptions === 'function') {
