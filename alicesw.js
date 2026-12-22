@@ -511,6 +511,15 @@
     return { items, page, hasNext, cursor: hasNext ? [start, total, page, ids, last].join(':') : null };
   }
 
+  // 安卓 0.18.0 的关联行只显示 title。只为详情中的按钮生成副本，搜索缓存和作品名保持原样。
+  function relatedRows(entries, offset = 0) {
+    return entries.map((entry, index) => {
+      const order = String(offset + index + 1).padStart(2, '0');
+      const title = entry.title.replace(/\s+/g, ' ').trim();
+      return { ...entry, title: order + '\u2002·\u2002' + title };
+    });
+  }
+
   async function related(value, req = {}) {
     const id = number(value), page = Number(number(req.page || 1));
     const internal = await internalId(this, id);
@@ -530,7 +539,8 @@
     const score = b => b.tags.filter(t => tags.has(t)).length;
     if (tags.size) items.sort((a, b) => score(b) - score(a));
     const hasNext = items.length > 0 && data.similar_more === true && Number(data.similar_next) > Number(cursor);
-    return { items, page, hasNext, cursor: hasNext ? number(data.similar_next) : null };
+    return { items: relatedRows(items, Number(cursor)), page, hasNext,
+      cursor: hasNext ? number(data.similar_next) : null };
   }
 
   const authorCache = new Map();
@@ -552,7 +562,8 @@
         authorCache.set(keyword, result);
       }
       const items = result.items.filter(b => b.id !== info.id).slice(0, 6);
-      return items.length ? [{ title: exact ? '作者其他作品' : '同署名作品', items }] : [];
+      const label = exact ? '作者其他作品' : '同署名作品';
+      return items.length ? [{ title: label + '  ·  ' + items.length + ' 本', items: relatedRows(items) }] : [];
     } catch (error) {
       // 作者搜索不可用时仍可打开目录，通过作者标签重试。
       if (error.code === 'CANCELLED') throw error;
@@ -652,14 +663,19 @@
 
   // 本站阅读与预取共用等待时间。重复点击不延长等待，到期不自动重试。
   let nextChapterRequest = 0;
+  let delayFromSite = false;
   const pendingChapters = new Map();
   function pauseChapters(response) {
     const now = Date.now();
     const header = Object.entries(response?.headers || {}).find(([key]) => key.toLowerCase() === 'retry-after');
     const value = String(header?.[1] || '').trim();
     const until = /^\d+$/.test(value) ? now + Number(value) * 1000 : Date.parse(value);
-    nextChapterRequest = Math.max(nextChapterRequest,
-      Number.isSafeInteger(until) && until > now ? until : now + 60000);
+    const specified = Number.isSafeInteger(until) && until > now;
+    const deadline = specified ? until : now + 60000;
+    if (deadline >= nextChapterRequest) {
+      nextChapterRequest = deadline;
+      delayFromSite = specified;
+    }
     throw Park.error('BLOCKED', '原站请求过多，请稍后重试', { status: response?.status, siteCode: 'RATE_LIMIT' });
   }
   function checkChapterLimit(response) {
@@ -689,9 +705,12 @@
     if (!failure || failure.id !== id || Date.now() >= failure.until ||
         !chapters.some(c => c.id === failure.cid)) return '';
     const wait = Math.ceil((nextChapterRequest - Date.now()) / 1000);
-    return '最近章节请求失败 · ' + failure.label + '\n' +
-      (wait > 0 ? '原站限流，已暂停章节请求。请约 ' + wait + ' 秒后再试。' :
-        '可在「更多 → 在浏览器中打开」前往原站选择章节。') + '\n\n';
+    const heading = '最近章节请求失败 · ' + failure.label + '\n';
+    if (wait > 0) return heading + (delayFromSite ? '按原站要求暂停请求，约 ' : '原站未说明恢复时间，插件还会暂停约 ') +
+      wait + ' 秒。到期不会自动重试。\n\n';
+    if (failure.limited) return heading + '插件等待时间已结束，原站可能仍在限流。请勿连续重试。\n\n';
+    if (failure.loading) return heading + '网页尚未返回正文，可在书源设置中选择「章节接口」。\n\n';
+    return heading + '可在「更多 → 在浏览器中打开」前往原站选择章节。\n\n';
   }
   function readerBlocked(response, code) {
     if (response?.status === 403 && typeof response.body === 'string' && response.body.length < 4096) {
@@ -842,14 +861,18 @@
   async function readChapter(source, id, cid, trace) {
     const path = '/api/v1/chapters/' + cid;
     const session = source.store.get('session', '');
-    let data;
-    try {
-      // Android 的 document 请求会在站点隔离的 WebView 内打开本章。
+    // 原站阅读网页会自行加载章节。WebView 交付的快照仍可能是加载页，
+    // 两条路径互斥，避免此时由插件再请求一次同章数据。
+    if (source.config?.chapterMode === 'page') {
       const html = await browserRead(source, '/read/' + cid, true, trace);
       const chapter = await pageChapter(source, html, id, cid, trace);
       if (source.store.get('session', '') !== session) requireLogin();
-      if (chapter) return chapter;
-      // 页面只有前端框架时，使用同一站点的浏览器会话读取 JSON。
+      if (!chapter) fail('网页没有返回可核实的完整章节');
+      return chapter;
+    }
+    let data;
+    try {
+      // 默认只在站点浏览器会话中读取章节数据，不先导航到动态阅读页。
       data = chapterData(decode(await browserRead(source, path, false, trace)));
     } catch (error) {
       // 只在宿主不支持浏览器请求或原站明确要求登录时走原生读取。拒绝、限流、验证和取消直接结束。
@@ -884,12 +907,13 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.6', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.7', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
     homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
     description: '随机找书、章节追更、作品统计、原站书架与登录续期',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
-    settings: [{ key: 'authorPreview', type: 'switch', label: '详情页预览作者其他作品', default: true },
+    settings: [select('chapterMode', '正文读取方式', { api: '章节接口', page: '阅读网页' }, 'api'),
+      { key: 'authorPreview', type: 'switch', label: '详情页预览作者其他作品', default: true },
       { key: 'shelfGroup', type: 'text', label: '新收藏分组名称（留空使用原站默认分组）', default: '' }],
     account: {
       type: 'cookies', title: '爱丽丝书屋网页登录', required: false,
@@ -1015,7 +1039,8 @@
       } catch (error) {
         if (error?.code === 'CANCELLED' || revision !== loginRevision) throw error;
         const failure = readError(error, trace);
-        lastReadFailure = { id, cid, label: trace.label, until: Math.max(nextChapterRequest, Date.now() + 180000) };
+        lastReadFailure = { id, cid, label: trace.label, limited: error?.siteCode === 'RATE_LIMIT',
+          loading: trace.page === '网页仍在加载', until: Math.max(nextChapterRequest, Date.now() + 180000) };
         throw failure;
       } finally { pendingChapters.delete(key); }
     }
