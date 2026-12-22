@@ -1,0 +1,16 @@
+{
+  "name": "爱丽丝书屋测试版",
+  "apiVersion": 2,
+  "sources": [
+    {
+      "key": "aliceswtest",
+      "name": "爱丽丝书屋（测试版）",
+      "version": "2.1.4",
+      "minAppVersion": "0.9.2",
+      "description": "浏览器正文测试，账号与记录独立。书架操作仍会同步原站。",
+      "file": "alicesw-test-2.1.4.js",
+      "sha256": "6031356dda3233e6b78df40fbdb382dac0d933ffced8c472352777d23e1c6bd1",
+      "apiVersion": 2
+    }
+  ]
+}
