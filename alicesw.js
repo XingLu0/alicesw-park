@@ -709,7 +709,7 @@
     if (wait > 0) return heading + (delayFromSite ? '按原站要求暂停请求，约 ' : '原站未说明恢复时间，插件还会暂停约 ') +
       wait + ' 秒。到期不会自动重试。\n\n';
     if (failure.limited) return heading + '插件等待时间已结束，原站可能仍在限流。请勿连续重试。\n\n';
-    if (failure.loading) return heading + '网页尚未返回正文，可在书源设置中选择「章节接口」。\n\n';
+    if (failure.loading) return heading + '客户端交回的网页还没有完整正文。本次未补发章节接口请求。\n\n';
     return heading + '可在「更多 → 在浏览器中打开」前往原站选择章节。\n\n';
   }
   function readerBlocked(response, code) {
@@ -734,7 +734,7 @@
     trace.status = 0;
     const url = home + path;
     const response = await source.http.get(url, {
-      mode: 'browser', origin: home, timeout: 18000,
+      mode: 'browser', origin: home, timeout: document ? 25000 : 18000,
       ...(document ? { document: true } : { headers: { Accept: 'application/json' } })
     });
     trace.status = response.status;
@@ -787,20 +787,27 @@
     if (c && c.book_id != null && String(c.book_id) !== internal) fail('目录与作品不匹配');
     return verifiedFree(c) ? c : null;
   }
+  const chapterContent = '[class*="ChapterContent_content__"]';
+  const otherBodies = ['[class*="page_prose__"]', '[itemprop="articleBody"]',
+    '#chapter-content', '.chapter-content', '#reader-content', '.reader-content'];
+  // 0.18.0 只会在正文尚未命中且页面没有可见文字时继续等同一份文档。
+  // 只声明段落就绪信号，不把加载动画当成验证层，也不执行确认动作。
+  const readySelector = [chapterContent, ...otherBodies, 'main article']
+    .map(selector => selector + ' p:not(:empty)').join(', ');
   const bodyMarker = /<article\b|chapter-content|reader-content|articleBody|ChapterContent_content__|page_prose__/i;
+  const loadingMarker = /\bclass\s*=\s*["'][^"']*\breader-loading\b/i;
+  const loadingText = /^(?:正在)?(?:加载|载入)(?:中)?[.。…]*$/;
   // 动态页面没有章节数据时，只接受明确的正文容器和经原站目录核实的完整免费章。
   async function renderedChapter(source, html, id, cid, trace) {
-    if (!bodyMarker.test(html)) return null;
     const doc = Park.html.parse(html);
     // 连续阅读网页可能同时展示相邻章。只在同一个章节区域内配对标题与正文。
     const segments = doc.querySelectorAll('[class*="page_segment__"]');
     const regions = segments.length ? segments : [doc];
     const candidates = [];
-    const hidden = '[hidden], [aria-hidden="true"], [data-preview], [inert]';
+    const hidden = '[hidden], [aria-hidden="true"], [data-preview], [inert], [aria-busy="true"], .reader-loading';
     for (const region of regions) {
-      const content = region.querySelectorAll('[class*="ChapterContent_content__"]');
-      const bodies = content.length ? content : region.querySelectorAll(
-        '[class*="page_prose__"], [itemprop="articleBody"], #chapter-content, .chapter-content, #reader-content, .reader-content');
+      const content = region.querySelectorAll(chapterContent);
+      const bodies = content.length ? content : region.querySelectorAll(otherBodies.join(', '));
       const nodes = bodies.length ? bodies : region.querySelectorAll('main article');
       if (nodes.length !== 1) continue;
       const node = nodes[0];
@@ -831,31 +838,43 @@
   }
 
   async function pageChapter(source, html, id, cid, trace) {
-    // 原站也可能以 HTTP 200 返回错误页。只检查页面提示，不扫描小说正文或站点脚本。
+    trace.status = 0; // 文档请求已成功，后续解析失败不标记为 HTTP 错误。
     let page;
     try {
       page = payload(html, 'chapter');
     } catch (error) {
       if (error.code !== 'PARSE' && !(error instanceof SyntaxError)) throw error;
-      const visible = html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '').replace(/<[^>]*>/g, ' ');
-      if (/请使用浏览器访问本站|BOOK_SOURCE_BLOCKED|本章暂不可读|访问受限/.test(visible)) readerBlocked();
-      if (/请先?登录后阅读/.test(visible)) throw Park.error('LOGIN_REQUIRED', '原站要求登录后阅读');
-      const chapter = await renderedChapter(source, html, id, cid, trace);
-      if (chapter) return chapter;
-      const hasBody = bodyMarker.test(html);
-      if (!hasBody && /请求过多|请求过于频繁|操作过于频繁|too many requests/i.test(visible)) pauseChapters();
-      trace.page = hasBody ? '网页正文未通过核对' :
-        /class="[^"]*\breader-loading\b/i.test(html) ? '网页仍在加载' : '网页无正文区';
-      return null;
     }
-    const { result, resolve } = page;
-    const c = result.chapter;
-    if (number(result.book?.book_no) !== id || number(c.chapter_no) !== cid) fail('章节与作品不匹配');
-    if (c.can_read === false || result.can_read === false || c.is_preview === true || result.is_preview === true)
-      throw Park.error('BLOCKED', '请在原站确认本章阅读权限');
-    if (c.can_read !== true && result.can_read !== true) return null;
-    const text = resolve(c.content) || resolve(result.content);
-    return text.trim() ? chapterText(chapterName({ display_title: resolve(c.display_title), title: resolve(c.title) }), text) : null;
+    if (page) {
+      const { result, resolve } = page;
+      const c = result.chapter;
+      if (number(result.book?.book_no) !== id || number(c.chapter_no) !== cid) fail('章节与作品不匹配');
+      if (c.can_read === false || result.can_read === false || c.is_preview === true || result.is_preview === true)
+        throw Park.error('BLOCKED', '请在原站确认本章阅读权限');
+      if (c.can_read === true || result.can_read === true) {
+        const text = (resolve(c.content) || resolve(result.content)).trim();
+        if (text && !loadingMarker.test(text) && !loadingText.test(text)) {
+          return chapterText(chapterName({ display_title: resolve(c.display_title), title: resolve(c.title) }), text);
+        }
+      }
+    }
+    // 初始数据可能只有章节信息，而同一份网页已经渲染了正文。仍需通过免费目录核对。
+    const markup = html.replace(/<(script|style|noscript|template|head)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+    const visible = markup.replace(/<[^>]*>/g, ' ').trim();
+    const hasBody = bodyMarker.test(markup);
+    const loading = loadingMarker.test(markup) || loadingText.test(visible);
+    if (/请使用浏览器访问本站|BOOK_SOURCE_BLOCKED|本章暂不可读|访问受限/.test(visible)) readerBlocked();
+    if (/请先?登录后阅读/.test(visible)) throw Park.error('LOGIN_REQUIRED', '原站要求登录后阅读');
+    if ((!hasBody || loading || /^(?:HTTP\s*)?429\b/i.test(visible)) &&
+        /请求过多|请求过于频繁|操作过于频繁|too many requests/i.test(visible)) pauseChapters();
+    if (hasBody && !loadingText.test(visible)) {
+      const chapter = await renderedChapter(source, markup, id, cid, trace);
+      if (chapter) return chapter;
+    }
+    trace.loading = loading || !visible;
+    trace.page = trace.loading ? (visible ? '网页仍显示加载提示' : '网页仍为空白') :
+      hasBody ? '网页正文未通过核对' : '网页无正文区';
+    return null;
   }
 
   async function readChapter(source, id, cid, trace) {
@@ -863,7 +882,7 @@
     const session = source.store.get('session', '');
     // 原站阅读网页会自行加载章节。WebView 交付的快照仍可能是加载页，
     // 两条路径互斥，避免此时由插件再请求一次同章数据。
-    if (source.config?.chapterMode === 'page') {
+    if (source.config?.chapterMode !== 'api') {
       const html = await browserRead(source, '/read/' + cid, true, trace);
       const chapter = await pageChapter(source, html, id, cid, trace);
       if (source.store.get('session', '') !== session) requireLogin();
@@ -872,7 +891,7 @@
     }
     let data;
     try {
-      // 默认只在站点浏览器会话中读取章节数据，不先导航到动态阅读页。
+      // 手动选择章节接口时不导航到动态阅读页。
       data = chapterData(decode(await browserRead(source, path, false, trace)));
     } catch (error) {
       // 只在宿主不支持浏览器请求或原站明确要求登录时走原生读取。拒绝、限流、验证和取消直接结束。
@@ -907,12 +926,13 @@
   }
 
   Park.register({
-    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.7', minAppVersion: '0.9.2',
+    key: 'alicesw', name: '爱丽丝书屋', version: '2.1.8', minAppVersion: '0.9.2',
     type: 'novel', category: 'novel', language: 'zh', color: '#AD4979',
-    homepage: home, domains: ['www.alicesw.com'], network: { mode: 'native' },
+    homepage: home, domains: ['www.alicesw.com'],
+    network: { mode: 'native', confirmation: { readySelector } },
     description: '随机找书、章节追更、作品统计、原站书架与登录续期',
     linkPatterns: ['alicesw\\.com/books/([0-9]+)'], idPattern: '^[1-9]\\d{0,14}$',
-    settings: [select('chapterMode', '正文读取方式', { api: '章节接口', page: '阅读网页' }, 'api'),
+    settings: [select('chapterMode', '正文读取方式', { page: '阅读网页（等待正文）', api: '章节接口' }, 'page'),
       { key: 'authorPreview', type: 'switch', label: '详情页预览作者其他作品', default: true },
       { key: 'shelfGroup', type: 'text', label: '新收藏分组名称（留空使用原站默认分组）', default: '' }],
     account: {
@@ -1040,7 +1060,7 @@
         if (error?.code === 'CANCELLED' || revision !== loginRevision) throw error;
         const failure = readError(error, trace);
         lastReadFailure = { id, cid, label: trace.label, limited: error?.siteCode === 'RATE_LIMIT',
-          loading: trace.page === '网页仍在加载', until: Math.max(nextChapterRequest, Date.now() + 180000) };
+          loading: trace.loading, until: Math.max(nextChapterRequest, Date.now() + 180000) };
         throw failure;
       } finally { pendingChapters.delete(key); }
     }
